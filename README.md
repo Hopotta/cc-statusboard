@@ -43,11 +43,13 @@ Run the installer once from any directory:
 
 ```bat
 # Windows (CMD / PowerShell; can also be double-clicked in Explorer)
-<drive>\redacted-path\py\project-root\cc-statusboard\bin\install.cmd
+# Replace <project-folder> with this checkout's location; run it from any directory.
+<project-folder>\bin\install.cmd
 ```
 
 ```bash
 # macOS / Linux (bash, zsh, fish, or sh)
+# Replace /path/to/cc-statusboard with this checkout's location.
 /path/to/cc-statusboard/bin/install
 ```
 
