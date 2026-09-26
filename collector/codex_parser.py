@@ -40,8 +40,8 @@ def iter_jsonl_files() -> Iterable[Path]:
             yield path
 
 
-def _safe_load(path: Path) -> List[Dict[str, Any]]:
-    entries: List[Dict[str, Any]] = []
+def _safe_load(path: Path) -> Iterable[Dict[str, Any]]:
+    """Stream rollout rows without retaining large response payloads."""
     try:
         with path.open("r", encoding="utf-8", errors="replace") as handle:
             for line in handle:
@@ -52,10 +52,9 @@ def _safe_load(path: Path) -> List[Dict[str, Any]]:
                 except json.JSONDecodeError:
                     continue
                 if isinstance(item, dict):
-                    entries.append(item)
+                    yield item
     except OSError:
-        return []
-    return entries
+        return
 
 
 def _parse_ts(value: Any) -> Optional[datetime]:
@@ -140,44 +139,30 @@ def _usage_delta(current: Dict[str, Any], previous: Optional[Dict[str, int]]) ->
     return {key: values[key] - previous.get(key, 0) for key in keys}
 
 
+_RAW_USAGE_KEYS = (
+    "input_tokens", "cached_input_tokens",
+    "cache_write_input_tokens", "output_tokens",
+)
+
+
+def _usage_counters(raw: Any) -> Optional[Dict[str, int]]:
+    if not isinstance(raw, dict):
+        return None
+    return {key: _as_int(raw.get(key)) for key in _RAW_USAGE_KEYS}
+
+
 def _scan_file(path: Path, mtime: float, want_timeline: bool) -> FileScan:
-    entries = _safe_load(path)
     scan = FileScan(path=path, is_subagent=False, mtime=mtime)
     events: Optional[List[Dict[str, Any]]] = [] if want_timeline else None
     model_by_turn: Dict[str, str] = {}
     fallback_model = "Codex"
 
-    # Context rows carry the selected model, while usage rows point back to a
-    # turn.  Collect this mapping before consuming the usage events because
-    # the two row types are allowed to arrive in either order.
-    for entry in entries:
-        if entry.get("type") == "session_meta":
-            payload = entry.get("payload") or {}
-            if isinstance(payload, dict):
-                model = payload.get("model")
-                if isinstance(model, str) and model:
-                    fallback_model = model
-        if entry.get("type") != "turn_context":
-            continue
-        payload = entry.get("payload") or {}
-        if not isinstance(payload, dict):
-            continue
-        model = payload.get("model")
-        if not isinstance(model, str) or not model:
-            continue
-        for key in ("turn_id", "root_turn_id"):
-            turn_id = payload.get(key)
-            if isinstance(turn_id, str):
-                model_by_turn[turn_id] = model
-
-    seen_responses: set[str] = set()
-    # Codex pre-0.6 rollouts do not have ``token_usage_record``.  Their
-    # `event_msg/token_count` entries expose a cumulative counter instead.
-    # Never consume both shapes from one file: some migrations retain legacy
-    # telemetry alongside the modern canonical records.
-    has_canonical_usage = any(entry.get("type") == "token_usage_record" for entry in entries)
-    prior_legacy_total: Optional[Dict[str, int]] = None
-    for entry in entries:
+    # Retain only small usage counters while streaming message/tool events.
+    # Model context may arrive after usage; resolve it when the file ends.
+    canonical_records: List[tuple[Any, Any, Any, Any, Dict[str, int]]] = []
+    legacy_records: List[tuple[Any, Optional[Dict[str, int]], Optional[Dict[str, int]]]] = []
+    has_canonical_usage = False
+    for entry in _safe_load(path):
         timestamp = entry.get("timestamp")
         if isinstance(timestamp, str):
             if scan.first_ts is None:
@@ -200,52 +185,36 @@ def _scan_file(path: Path, mtime: float, want_timeline: bool) -> FileScan:
             if isinstance(cwd, str):
                 scan.cwd = cwd
 
+        if entry.get("type") == "session_meta":
+            model = payload.get("model")
+            if isinstance(model, str) and model:
+                fallback_model = model
+        elif entry.get("type") == "turn_context":
+            model = payload.get("model")
+            if isinstance(model, str) and model:
+                for key in ("turn_id", "root_turn_id"):
+                    turn_id = payload.get(key)
+                    if isinstance(turn_id, str):
+                        model_by_turn[turn_id] = model
+
         if entry.get("type") == "token_usage_record":
-            response_id = payload.get("response_id")
-            if isinstance(response_id, str):
-                if response_id in seen_responses:
-                    continue
-                seen_responses.add(response_id)
-            model = (
-                model_by_turn.get(str(payload.get("turn_id")))
-                or model_by_turn.get(str(payload.get("root_turn_id")))
-                or "Codex"
-            )
-            usage = payload.get("usage")
-            if isinstance(usage, dict):
-                _add_usage(scan, model, timestamp, usage)
+            has_canonical_usage = True
+            usage = _usage_counters(payload.get("usage"))
+            if usage is not None:
+                canonical_records.append((timestamp, payload.get("response_id"),
+                                          payload.get("turn_id"),
+                                          payload.get("root_turn_id"), usage))
             continue
 
-        if entry.get("type") == "event_msg" and not has_canonical_usage:
+        if entry.get("type") == "event_msg":
             if payload.get("type") != "token_count":
                 continue
             info = payload.get("info")
             if not isinstance(info, dict):
                 continue
-            cumulative = info.get("total_token_usage")
-            latest = info.get("last_token_usage")
-            legacy_usage: Optional[Dict[str, int]] = None
-            if isinstance(cumulative, dict):
-                delta = _usage_delta(cumulative, prior_legacy_total)
-                # A reset is not a billable delta; prefer the explicit last
-                # response counter in that rare case.
-                if prior_legacy_total is not None and any(
-                    _as_int(cumulative.get(key)) < prior_legacy_total.get(key, 0)
-                    for key in delta
-                ) and isinstance(latest, dict):
-                    legacy_usage = {key: _as_int(latest.get(key)) for key in delta}
-                else:
-                    legacy_usage = delta
-                prior_legacy_total = {
-                    key: _as_int(cumulative.get(key)) for key in delta
-                }
-            elif isinstance(latest, dict):
-                legacy_usage = {key: _as_int(latest.get(key)) for key in (
-                    "input_tokens", "cached_input_tokens",
-                    "cache_write_input_tokens", "output_tokens",
-                )}
-            if legacy_usage:
-                _add_usage(scan, fallback_model, timestamp, legacy_usage)
+            legacy_records.append((timestamp,
+                                   _usage_counters(info.get("total_token_usage")),
+                                   _usage_counters(info.get("last_token_usage"))))
             continue
 
         if entry.get("type") != "response_item":
@@ -277,6 +246,39 @@ def _scan_file(path: Path, mtime: float, want_timeline: bool) -> FileScan:
             scan.tool_counts[name] += 1
             if events is not None and isinstance(timestamp, str):
                 events.append({"t": timestamp, "kind": "tool", "label": name})
+
+    # Never consume both telemetry shapes from one file. Canonical response
+    # records supersede older cumulative event counters during migrations.
+    if has_canonical_usage:
+        seen_responses: set[str] = set()
+        for timestamp, response_id, turn_id, root_turn_id, usage in canonical_records:
+            if isinstance(response_id, str):
+                if response_id in seen_responses:
+                    continue
+                seen_responses.add(response_id)
+            model = (model_by_turn.get(str(turn_id))
+                     or model_by_turn.get(str(root_turn_id)) or "Codex")
+            _add_usage(scan, model, timestamp, usage)
+    else:
+        prior_legacy_total: Optional[Dict[str, int]] = None
+        for timestamp, cumulative, latest in legacy_records:
+            legacy_usage: Optional[Dict[str, int]] = None
+            if cumulative is not None:
+                delta = _usage_delta(cumulative, prior_legacy_total)
+                # A reset is not a billable delta; prefer the explicit last
+                # response counter in that rare case.
+                if prior_legacy_total is not None and any(
+                    cumulative.get(key, 0) < prior_legacy_total.get(key, 0)
+                    for key in delta
+                ) and latest is not None:
+                    legacy_usage = latest
+                else:
+                    legacy_usage = delta
+                prior_legacy_total = cumulative
+            elif latest is not None:
+                legacy_usage = latest
+            if legacy_usage:
+                _add_usage(scan, fallback_model, timestamp, legacy_usage)
 
     if not scan.tokens:
         # A handful of rollout files are imported transcript/metadata stubs:

@@ -15,6 +15,7 @@ drift apart, one of the two is wrong.  Static-only — nothing here runs.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Dict, List, Literal, NotRequired, Optional, TypedDict
 
 
@@ -55,6 +56,7 @@ class ProjectSummaryRow(TypedDict):
     activeSeconds: int
     tokens: int
     modelUsage: Dict[str, TokenUsage]
+    cost: NotRequired[float]
 
 
 class SessionSummaryRow(ProjectSummaryRow):
@@ -79,6 +81,7 @@ class UsageRollups(TypedDict):
     totals: UsageTotals
     models: List[ModelUsageRow]
     daily: List[DailyUsageSlot]
+    fileCosts: Dict[Path, float]
 
 
 class PricingInfo(TypedDict):

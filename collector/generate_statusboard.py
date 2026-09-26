@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, cast
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
 
 DEFAULT_OUT = Path(__file__).resolve().parent.parent / "statusboard.json"
 CCUSAGE_CACHE_PATH = Path(__file__).resolve().parent.parent / ".ccusage_cache.json"
+_publish_lock = threading.Lock()
 
 # Sentinel (status report §5.4): the task definition filters system-injected
 # user-shaped entries by prefix/regex heuristics against an unversioned,
@@ -105,9 +107,12 @@ def _build_meta(pricing_info: Optional["PricingInfo"],
     cc_other = sum(v for k, v in model_tokens.items()
                    if k not in native_names) or None
     native_total = sum(m["totalTokens"] for m in native_models)
+    matched_native_total = sum(
+        m["totalTokens"] for m in native_models if m["modelName"] in model_tokens
+    )
     diff = None
     if prices and cc_total:
-        diff = round((native_total - cc_total) / cc_total * 100, 2)
+        diff = round((matched_native_total - cc_total) / cc_total * 100, 2)
     # Share of the native token volume covered by a model-level price.
     # A 0.0 price in the table counts as covered (explicit free/unknown
     # pricing per ccusage); models absent from the table are the gap.
@@ -169,7 +174,7 @@ def _build_combined_meta(claude_meta: "StatusboardMeta",
 def _build_payload(scans: List[jsonl_parser.FileScan],
                    usage: "Any") -> "StatusboardArtifact":
     """Build one artifact body from a single adapter's scans and rollups."""
-    jsonl = jsonl_parser.summarize(scans)
+    jsonl = jsonl_parser.summarize(scans, file_costs=usage["fileCosts"])
     _warn_injection_share(jsonl.get("filterStats"))
     advanced = build_advanced(scans, totals=usage["totals"], jsonl_summary=jsonl)
     return aggregator.aggregate(
@@ -264,16 +269,29 @@ def write_statusboard(out_path: Path, payload: Mapping[str, Any],
     for human inspection.
     """
     import os
+    import tempfile
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if pretty:
         text = json.dumps(payload, indent=2, ensure_ascii=False)
     else:
         text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
 
-    # Atomic write: tmp file in the same directory, then os.replace.
-    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, out_path)
+    # Each writer needs its own temporary file: the watcher and the pricing
+    # reconciler can publish concurrently. Keep it beside the artifact so the
+    # final rename remains atomic on the same filesystem.
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=out_path.parent,
+        prefix=out_path.name + ".", suffix=".tmp", delete=False,
+    ) as handle:
+        tmp = Path(handle.name)
+        handle.write(text)
+    try:
+        # Windows can reject simultaneous replacements of the same target,
+        # even when each writer owns a different temporary file.
+        with _publish_lock:
+            os.replace(tmp, out_path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
     s = payload.get("summary", {})
     meta = payload.get("meta", {})

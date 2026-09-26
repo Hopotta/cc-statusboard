@@ -10,8 +10,8 @@ scans (see native_usage.py).  ccusage's remaining roles:
 
   1. pricing: its daily `modelBreakdowns` provide per-model blended unit
      prices (model cost / model tokens) used to price native tokens;
-  2. reconciliation: its totals are the external cross-check for the
-     native numbers (the known ~5% gap is expected and logged).
+  2. reconciliation: its model totals are the external cross-check for the
+     same-model native totals; unrelated agent volume is excluded.
 
 `refresh` runs `ccusage daily --json` SERIALLY with a generous timeout
 (300 s: the CLI takes ~30 s per call at ~283 MB and chokes when run in
@@ -19,7 +19,7 @@ parallel).  It is meant to be called from a daemon thread at server
 startup and every RECONCILE_INTERVAL seconds — never from the rebuild
 path.  Output is cached in `.ccusage_cache.json`
 (`{fingerprint, ranAt, daily}`; legacy caches with a `session` block are
-still readable).
+still readable). Unchanged logs skip a refresh only while that cache is fresh.
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from .contracts import PricingInfo
 
 DEFAULT_TIMEOUT = 300  # seconds; 60 was set when the corpus was 10× smaller
+RECONCILE_INTERVAL_SECONDS = 6 * 60 * 60
 
 
 def ccusage_fingerprint(files: Iterable[Path]) -> str:
@@ -117,8 +118,14 @@ def refresh(cache_path: Path,
 
     cached = read_cache(cache_path, fingerprint)
     if cached is not None:
-        log("[ccusage] inputs unchanged - reconcile skipped (fingerprint hit)")
-        return None
+        try:
+            ran_at = datetime.fromisoformat(cached["ranAt"].replace("Z", "+00:00"))
+            age = (datetime.now(timezone.utc) - ran_at).total_seconds()
+        except (AttributeError, TypeError, ValueError):
+            age = RECONCILE_INTERVAL_SECONDS
+        if 0 <= age < RECONCILE_INTERVAL_SECONDS:
+            log("[ccusage] inputs unchanged and pricing fresh - reconcile skipped")
+            return None
 
     start = time.monotonic()
     try:
@@ -166,9 +173,6 @@ def load_pricing(cache_path: Path) -> Optional["PricingInfo"]:
         "asOf": cached["ranAt"],
         "modelTokens": model_tokens,
     }
-
-
-RECONCILE_INTERVAL_SECONDS = 6 * 60 * 60  # a few times a day is plenty
 
 
 def reconciler_loop(cache_path: Path,

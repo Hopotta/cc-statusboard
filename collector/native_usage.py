@@ -22,6 +22,7 @@ and ccusage's own day boundaries.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Union, cast
 
 from .jsonl_parser import FileScan
@@ -103,6 +104,17 @@ def native_usage(scans: List[FileScan],
             costs[name] = round(sum(bucket[f] for f in _TOKEN_FIELDS) * avg_price, 6)
     total_cost = round(sum(costs.values()), 6)
 
+    file_costs: Dict[Path, float] = {}
+    for scan in scans:
+        file_cost = 0.0
+        for name, bucket in scan.model_usage.items():
+            model_price = (pricing or {}).get(name)
+            if model_price is not None:
+                file_cost += _cost_bucket(bucket, model_price)
+            elif fallback_missing:
+                file_cost += sum(bucket.get(field, 0) for field in _TOKEN_FIELDS) * avg_price
+        file_costs[scan.path] = round(file_cost, 6)
+
     models: List[Dict[str, Any]] = []
     for name, bucket in models_acc.items():
         total = sum(bucket[f] for f in _TOKEN_FIELDS)
@@ -141,6 +153,7 @@ def native_usage(scans: List[FileScan],
         "totals": {**totals, "totalCost": total_cost},
         "models": models,
         "daily": daily,
+        "fileCosts": file_costs,
     })
 
 
@@ -187,4 +200,7 @@ def merge_usage_rollups(rollups: List[UsageRollups]) -> UsageRollups:
             totals[key] += merged_model[key]
     totals["totalTokens"] = sum(totals.values())
     totals["totalCost"] = round(sum(float(model["cost"]) for model in models), 6)
-    return cast(UsageRollups, {"totals": totals, "models": models, "daily": daily})
+    file_costs = {path: cost for rollup in rollups
+                  for path, cost in rollup["fileCosts"].items()}
+    return cast(UsageRollups, {"totals": totals, "models": models,
+                               "daily": daily, "fileCosts": file_costs})

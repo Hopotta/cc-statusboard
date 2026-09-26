@@ -179,7 +179,7 @@ def aggregate(
             "activeSeconds": proj["activeSeconds"],
             "activeHuman": _fmt_seconds(proj["activeSeconds"]),
             "tokens": proj.get("tokens", 0),
-            "cost": round(price(proj.get("modelUsage")), 4),
+            "cost": round(proj["cost"] if "cost" in proj else price(proj.get("modelUsage")), 4),
             "files": proj["files"],
             # A zero-task project has no average (its active time is 0 by
             # construction — this guards adversarial input, not division).
@@ -197,7 +197,7 @@ def aggregate(
             "activeSeconds": sess["activeSeconds"],
             "activeHuman": _fmt_seconds(sess["activeSeconds"]),
             "tokens": sess.get("tokens", 0),
-            "cost": round(price(sess.get("modelUsage")), 4),
+            "cost": round(sess["cost"] if "cost" in sess else price(sess.get("modelUsage")), 4),
             "averageSeconds": int(sess["activeSeconds"] / sess["tasks"]) if sess["tasks"] else 0,
             "firstTs": sess.get("firstTs"),
             "lastTs": sess.get("lastTs"),

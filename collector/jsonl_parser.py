@@ -32,7 +32,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .contracts import JsonlSummary, ProjectSummaryRow, SessionSummaryRow, TokenUsage
@@ -64,9 +64,8 @@ def iter_jsonl_files(root: Optional[Path] = None) -> Iterable[Path]:
         yield path
 
 
-def _safe_load(path: Path) -> List[Dict[str, Any]]:
-    """Read a jsonl file and parse each non-empty line as JSON; skip malformed lines."""
-    out: List[Dict[str, Any]] = []
+def _safe_load(path: Path) -> Iterable[Dict[str, Any]]:
+    """Stream JSONL rows so unknown or large fields do not stay in memory."""
     try:
         with path.open("r", encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -74,12 +73,13 @@ def _safe_load(path: Path) -> List[Dict[str, Any]]:
                 if not line:
                     continue
                 try:
-                    out.append(json.loads(line))
+                    entry = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if isinstance(entry, dict):
+                    yield entry
     except OSError:
-        return []
-    return out
+        return
 
 
 def extract_text(content: Any) -> str:
@@ -226,12 +226,11 @@ def scan_all(root: Optional[Path] = None,
 
 
 def _scan_file(path: Path, mtime: float, want_timeline: bool) -> FileScan:
-    entries = _safe_load(path)
     scan = FileScan(path=path, is_subagent=is_subagent_file(path), mtime=mtime)
     seen_ids: set = set()
     events: Optional[List[Dict[str, Any]]] = [] if want_timeline else None
 
-    for e in entries:
+    for e in _safe_load(path):
         ts = e.get("timestamp")
         if isinstance(ts, str):
             if scan.first_ts is None:
@@ -445,7 +444,8 @@ def project_groups(scans: List[FileScan]) -> List[Tuple[str, str, List[FileScan]
     return out
 
 
-def project_rollup(scans: List[FileScan]) -> List["ProjectSummaryRow"]:
+def project_rollup(scans: List[FileScan],
+                   file_costs: Optional[Mapping[Path, float]] = None) -> List["ProjectSummaryRow"]:
     """Per-project rollup derived from file scans (same shape as before)."""
     rollup: List["ProjectSummaryRow"] = []
     for key, label, group in project_groups(scans):
@@ -472,7 +472,7 @@ def project_rollup(scans: List[FileScan]) -> List["ProjectSummaryRow"]:
             if not s.is_subagent:
                 tasks_total += len(s.task_isos)
                 active_total += compute_active_time(s.task_isos)
-        rollup.append({
+        row: ProjectSummaryRow = {
             "project": label,
             "projectPath": first_cwd,
             "files": len(group),
@@ -480,7 +480,10 @@ def project_rollup(scans: List[FileScan]) -> List["ProjectSummaryRow"]:
             "activeSeconds": active_total,
             "tokens": tokens_total,
             "modelUsage": model_usage,
-        })
+        }
+        if file_costs is not None:
+            row["cost"] = sum(file_costs.get(s.path, 0.0) for s in group)
+        rollup.append(row)
     # Empty launch/metadata files are not activity.  Keeping them used to
     # create project rows containing an all-zero quartet of telemetry.
     rollup = [row for row in rollup if row["tokens"] or row["tasks"] or row["activeSeconds"]]
@@ -488,7 +491,8 @@ def project_rollup(scans: List[FileScan]) -> List["ProjectSummaryRow"]:
     return rollup
 
 
-def session_rollup(scans: List[FileScan]) -> List["SessionSummaryRow"]:
+def session_rollup(scans: List[FileScan],
+                   file_costs: Optional[Mapping[Path, float]] = None) -> List["SessionSummaryRow"]:
     """
     Per-session rollup (P1-3).  A session is one main JSONL file; subagent
     sidechain files fold into the session whose folder they live under.
@@ -524,7 +528,7 @@ def session_rollup(scans: List[FileScan]) -> List["SessionSummaryRow"]:
                 acc["cacheReadTokens"] += bucket.get("cacheReadTokens", 0)
         tasks_total = sum(len(s.task_isos) for s in main)
         active_total = sum(compute_active_time(s.task_isos) for s in main)
-        sessions.append({
+        row: SessionSummaryRow = {
             "sessionId": uuid,
             "project": project_label_from_cwd(anchor.cwd),
             "projectPath": anchor.cwd,
@@ -535,7 +539,10 @@ def session_rollup(scans: List[FileScan]) -> List["SessionSummaryRow"]:
             "modelUsage": model_usage,
             "firstTs": anchor.first_ts,
             "lastTs": anchor.last_ts,
-        })
+        }
+        if file_costs is not None:
+            row["cost"] = sum(file_costs.get(s.path, 0.0) for s in group)
+        sessions.append(row)
     # Do not represent metadata-only launch files as sessions.  A row is
     # useful once it has observed at least one task, token, or active span.
     sessions = [row for row in sessions if row["tokens"] or row["tasks"] or row["activeSeconds"]]
@@ -543,7 +550,8 @@ def session_rollup(scans: List[FileScan]) -> List["SessionSummaryRow"]:
     return sessions
 
 
-def summarize(scans: List[FileScan]) -> "JsonlSummary":
+def summarize(scans: List[FileScan],
+              file_costs: Optional[Mapping[Path, float]] = None) -> "JsonlSummary":
     """Aggregate file scans into the jsonl summary consumed by the aggregator."""
     main = [s for s in scans if not s.is_subagent]
     total_tasks = sum(len(s.task_isos) for s in main)
@@ -573,8 +581,8 @@ def summarize(scans: List[FileScan]) -> "JsonlSummary":
     return {
         "totalTasks": total_tasks,
         "totalActiveSeconds": total_active,
-        "projects": project_rollup(scans),
-        "sessions": session_rollup(scans),
+        "projects": project_rollup(scans, file_costs),
+        "sessions": session_rollup(scans, file_costs),
         "filesScanned": len(scans),
         "dailyTasks": [{"date": d, "tasks": c} for d, c in sorted(daily_tasks.items())],
         "dailyActive": [{"date": d, "activeSeconds": s} for d, s in sorted(daily_active.items())],

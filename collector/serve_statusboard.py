@@ -64,7 +64,7 @@ def _package_version() -> str:
         return version("cc-statusboard")
     except PackageNotFoundError:
         # Source checkouts remain runnable before the package is installed.
-        return "0.5.0"
+        return "0.6.0"
 
 
 class _SilentHandler(http.server.SimpleHTTPRequestHandler):
@@ -285,15 +285,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # 4. Rebuild after a background pricing refresh. The initial data scan
     # stays fast, while a new global data directory gains Claude pricing as
     # soon as ccusage has populated its cache.
+    rebuild_lock = threading.Lock()
+
     def rebuild() -> None:
-        try:
-            payload = generate_statusboard.build_statusboard(cache_path=cache_path)
-            generate_statusboard.write_statusboard(out, payload)
-            httpd.stale_since = None
-        except Exception:
-            if httpd.stale_since is None:
-                httpd.stale_since = time.time()
-            raise
+        # Watcher and reconciler callbacks run in different threads. Serialize
+        # the full scan and publish so an older snapshot cannot finish last.
+        with rebuild_lock:
+            try:
+                payload = generate_statusboard.build_statusboard(cache_path=cache_path)
+                generate_statusboard.write_statusboard(out, payload)
+                httpd.stale_since = None
+            except Exception:
+                if httpd.stale_since is None:
+                    httpd.stale_since = time.time()
+                raise
 
     from collector import reconcile
     reconcile.spawn_reconciler(cache_path, on_refresh=rebuild)

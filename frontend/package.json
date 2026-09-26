@@ -1,11 +1,11 @@
 {
   "name": "cc-statusboard-frontend",
   "private": true,
-  "version": "0.5.1",
+  "version": "0.6.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "tsc --noEmit && vite build",
     "preview": "vite preview --port 3456 --host",
     "statusboard": "cd .. && python collector/serve_statusboard.py",
     "statusboard:watch": "cd .. && python collector/serve_statusboard.py --watch",

@@ -2,6 +2,34 @@
 
 All notable changes to cc-statusboard will be documented in this file.
 
+## [0.6.0] - 2026-09-26
+
+### Changed
+
+- Minimum supported Python version is now 3.11, matching the collector's use
+  of `typing.NotRequired`.
+- Claude Code and Codex JSONL rows are streamed instead of loading each file
+  into a parsed list. Codex still reads each file once: it retains only usage
+  counters needed to resolve model context that arrives later in the log.
+- The frontend production build now checks TypeScript before running Vite.
+  A selected collector regression suite is versioned and runs in CI on
+  Windows and Linux; CI also checks the committed frontend bundle and builds
+  the Python wheel.
+
+### Fixed
+
+- Concurrent watcher and pricing refresh rebuilds are serialized. Artifact
+  writers use separate temporary files and serialize replacement of the
+  shared JSON file, avoiding publish failures on Windows and older snapshots
+  overwriting newer ones.
+- The native-vs-ccusage cross-check compares the same model set on both sides.
+  A native-only model no longer inflates `meta.totalTokensDiffPct`.
+- Project and session estimates now retain each file's input, output, and
+  cache token mix. Codex costs no longer use a global model-wide blended rate
+  when allocating cost to projects and sessions.
+- An unchanged JSONL fingerprint skips ccusage only while its pricing cache is
+  younger than six hours; an expired cache is refreshed even without new logs.
+
 ## [0.5.1] - 2026-09-13
 
 ### Added

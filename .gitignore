@@ -5,6 +5,7 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+build/
 
 # Node
 node_modules/
@@ -23,10 +24,22 @@ statusboard.local.json
 .ccusage_cache.json
 data/raw/
 
-# Planning docs - kept locally, not for public repo
+# Local instructions and planning docs
 cc-statusboard-plan.md
-tests/
+AGENTS.md
 CLAUDE.md
+
+# Portable regression suite; older local review cases stay local
+tests/*
+!tests/test_ccusage_cache.py
+!tests/test_codex_parser.py
+!tests/test_install_windows.py
+!tests/test_native_usage.py
+!tests/test_project_tokens.py
+!tests/test_reconcile.py
+!tests/test_serve_statusboard.py
+!tests/test_watcher.py
+!tests/test_integrity.py
 
 # Local screenshots
 .shots/

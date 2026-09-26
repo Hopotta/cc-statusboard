@@ -33,7 +33,7 @@ usage. Both are marked with "~" in the UI.
 
 ## Quick start
 
-Requires Python 3.9+. Install the project once to expose `cc-statusboard` on
+Requires Python 3.11+. Install the project once to expose `cc-statusboard` on
 your PATH; after that it works from **any directory and terminal**. The
 installed package includes the built frontend, so Node is not needed to run it.
 
@@ -269,9 +269,11 @@ exist rather than borrowing a project average.)
 > JSONL file. Multiple content blocks of one API response share a `message.id`
 > and each carry the full usage — each response is counted exactly once.
 
-Per-project cost is priced per model using unit prices derived from ccusage's
-daily `modelBreakdowns` (models without pricing data fall back to the global
-average unit price). Note ccusage's scope is broader than this dashboard's:
+Claude project and session costs use model rates derived from ccusage's daily
+`modelBreakdowns` (models without pricing data fall back to the priced-model
+average). Codex project and session estimates use each file's input, output,
+and cache token mix at the published API-equivalent rates. Note ccusage's
+scope is broader than this dashboard's:
 its daily rollup also covers other agents' session logs (`~/.codex` — the
 gpt-*/codex-* models). The artifact's cross-check (`meta.totalTokensDiffPct`)
 therefore compares only the models both sides see, excluding ccusage's
@@ -282,8 +284,8 @@ together with `meta.ccusageReconciledAt`).
 
 ## Adding a new agent
 
-The schema is intentionally agent-agnostic.  To wire up another agent (Codex,
-OpenCode, custom), add an adapter that emits the same shape as
+The schema is intentionally agent-agnostic. To wire up another agent (OpenCode
+or a custom agent), add an adapter that emits the same shape as
 `collector/jsonl_parser.py` and feed it into `aggregator.aggregate()`.
 
 ## Development
@@ -296,6 +298,12 @@ cd frontend && npm run dev                            # vite dev with HMR on :51
 
 Both the dev server (:5173) and the production server (:3456) read the same
 root `statusboard.json` — there is a single data artefact.
+
+Before shipping a change, run `python -m pytest tests -q` and
+`cd frontend && npm ci && npm run build`. The build script checks TypeScript
+before producing the frontend bundle shipped in the Python package. CI checks
+the collector on Windows and Linux and verifies that the committed bundle
+matches the frontend source.
 
 ## License
 
