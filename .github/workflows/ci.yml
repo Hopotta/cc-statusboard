@@ -38,6 +38,11 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
         working-directory: frontend
+      - name: Test frontend regressions
+        run: |
+          node scripts/date-range.test.mjs
+          node scripts/model-pricing-flags.test.mjs
+        working-directory: frontend
       - name: Type-check and build frontend
         run: npm run build
         working-directory: frontend

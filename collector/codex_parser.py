@@ -21,6 +21,8 @@ from .jsonl_parser import FileScan, is_real_user_task
 CODEX_HOME = Path(os.path.expanduser("~/.codex"))
 CODEX_SESSIONS_DIR = CODEX_HOME / "sessions"
 CODEX_ARCHIVED_SESSIONS_DIR = CODEX_HOME / "archived_sessions"
+# Bump when Codex FileScan interpretation changes.
+SCAN_CACHE_PARSER_VERSION = 1
 
 
 def iter_jsonl_files() -> Iterable[Path]:
@@ -296,8 +298,9 @@ def _scan_file(path: Path, mtime: float, want_timeline: bool) -> FileScan:
     return scan
 
 
-def scan_all(timeline_sessions: int = 10) -> List[FileScan]:
-    """Scan Codex rollouts once, adding timeline detail only for recents."""
+def scan_all(timeline_sessions: int = 10,
+             *, cache_path: Optional[Path] = None) -> List[FileScan]:
+    """Load unchanged Codex rollouts and scan changed files, with recent timelines."""
     files = list(iter_jsonl_files())
     mtimes: Dict[Path, float] = {}
     for path in files:
@@ -306,6 +309,17 @@ def scan_all(timeline_sessions: int = 10) -> List[FileScan]:
         except OSError:
             mtimes[path] = 0.0
     timeline_set = set(sorted(files, key=lambda path: mtimes[path], reverse=True)[:timeline_sessions])
+    if cache_path is not None:
+        from .scan_cache import scan_files
+
+        return scan_files(
+            files,
+            cache_path=cache_path,
+            source="codex",
+            parser_version=SCAN_CACHE_PARSER_VERSION,
+            timeline_paths=timeline_set,
+            scan_one=lambda path, mtime, want: _scan_file(path, mtime, want),
+        )
     return [_scan_file(path, mtimes[path], path in timeline_set) for path in files]
 
 

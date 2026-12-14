@@ -1,0 +1,38 @@
+[package]
+name = "statusboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local-first Coding Agent telemetry desktop dashboard"
+
+[lib]
+name = "statusboard_app_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+statusboard-domain = { workspace = true }
+statusboard-pricing = { workspace = true }
+statusboard-scanner = { workspace = true }
+statusboard-storage = { workspace = true }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-appender = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }

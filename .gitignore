@@ -22,6 +22,9 @@ Thumbs.db
 statusboard.json
 statusboard.local.json
 .ccusage_cache.json
+.openai_pricing_cache.json*
+.session_scan_cache.sqlite3*
+.recovered_claude_history.json
 data/raw/
 
 # Local instructions and planning docs
@@ -32,6 +35,7 @@ CLAUDE.md
 # Portable regression suite; older local review cases stay local
 tests/*
 !tests/test_ccusage_cache.py
+!tests/test_codex_pricing.py
 !tests/test_codex_parser.py
 !tests/test_install_windows.py
 !tests/test_native_usage.py
@@ -43,3 +47,8 @@ tests/*
 
 # Local screenshots
 .shots/
+
+# Rust / Tauri Desktop Build Artifacts
+target/
+dist-beta/
+src-tauri/gen/

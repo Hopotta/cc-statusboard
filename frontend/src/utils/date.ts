@@ -6,6 +6,28 @@ export function utcISODate(d: Date): string {
   return `${y}-${m}-${day}`;
 }
 
+/** Subtract calendar months in UTC, clamping to the final day of the target month. */
+export function subtractUtcCalendarMonths(date: Date, months: number): Date {
+  if (!Number.isInteger(months) || months < 0) {
+    throw new RangeError("months must be a non-negative integer");
+  }
+
+  const absoluteMonth = date.getUTCFullYear() * 12 + date.getUTCMonth() - months;
+  const year = Math.floor(absoluteMonth / 12);
+  const month = ((absoluteMonth % 12) + 12) % 12;
+  const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+
+  return new Date(Date.UTC(
+    year,
+    month,
+    Math.min(date.getUTCDate(), lastDay),
+    date.getUTCHours(),
+    date.getUTCMinutes(),
+    date.getUTCSeconds(),
+    date.getUTCMilliseconds(),
+  ));
+}
+
 /**Diff in whole days between two `YYYY-MM-DD` strings (b - a).*/
 export function diffDays(a: string, b: string): number {
   const [ay, am, ad] = a.split("-").map(Number);

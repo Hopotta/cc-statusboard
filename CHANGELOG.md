@@ -2,6 +2,50 @@
 
 All notable changes to cc-statusboard will be documented in this file.
 
+## [0.7.1] - 2026-10-15
+
+### Added
+
+- Project and session lists show their first 10 rows by default, with sticky
+  controls to show all rows or return to the top 10.
+- Codex API-equivalent estimates use bundled rates for explicitly listed
+  GPT-6/6.1 model IDs and a locally cached copy of OpenAI's official Standard
+  short-context catalog. Unknown IDs and internal aliases remain unpriced;
+  these estimates are not subscription billing.
+- An independent background worker refreshes the catalog every six hours and
+  retries failed refreshes or observed unknown IDs on a bounded 15-minute
+  cadence. Failed refreshes retain last-known-good rates, bundled rates remain
+  available offline without a valid cache, and published rate changes reprice
+  existing cached token history.
+- Model costs with no published rate are marked with a dash and a "No published
+  rate" tooltip; partial estimates are labeled, while ordinary zero-cost rows
+  retain their formatted value.
+
+### Changed
+
+- Expand and collapse controls use a minimal inline SVG chevron with a short
+  reduced-motion-aware flip. Their sticky footer spans the full panel, stays
+  available for the panel's full height, uses equal vertical insets, and waits
+  until the panel heading clears the footer before appearing.
+
+### Fixed
+
+- Token throughput's rolling 1M, 3M, 6M and 1Y presets now start from the
+  corresponding date before today's UTC date, clamping at month ends and across
+  leap years. The all-time and custom date ranges remain available.
+
+## [0.7.0] - 2026-10-15
+
+### Changed
+
+- Claude Code and Codex session scans are now cached in a local SQLite database.
+  Rebuilds reuse unchanged sessions, rescan only new or changed files, and
+  replace changed-session snapshots so tokens are never added twice. Raw prompt
+  text is not copied into the cache.
+- When source logs are missing, an older local statusboard can restore Claude
+  session, project, daily and model summaries. The archive is kept separately
+  and imported only when its session IDs and dates do not overlap live data.
+
 ## [0.6.0] - 2026-09-26
 
 ### Changed

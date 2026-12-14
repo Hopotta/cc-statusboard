@@ -11,14 +11,16 @@ Usage:
     python collector/generate_statusboard.py --reconcile     # refresh ccusage cache first
 
 Data flow (A3, 2026-08-31):
-    JSONL scans -> native totals/models/daily (native_usage.py) -> aggregate
+    cached JSONL session scans -> native totals/models/daily -> aggregate
     ccusage cache -> pricing (per-model unit prices) + cross-check totals
 
 The rebuild critical path NEVER runs the ccusage CLI — it is an
 O(all-data) external process (28–32 s per call at ~283 MB) that froze the
-dashboard during active use.  ccusage is reconciled in the background
-instead (see reconcile.py); its cached output of any age still supplies
-pricing, and a missing cache simply prices everything at 0 with
+dashboard during active use. Unchanged sessions are reused from a local
+SQLite cache; new or changed sessions refresh their individual snapshots.
+ccusage is reconciled in the background instead (see reconcile.py); its cached
+output of any age still supplies pricing, and a missing cache simply prices
+everything at 0 with
 `meta.pricingSource = "none"`.
 """
 
@@ -132,12 +134,15 @@ def _build_meta(pricing_info: Optional["PricingInfo"],
     })
 
 
-def _build_codex_meta(native_models: List["ModelUsageRow"]) -> "StatusboardMeta":
+def _build_codex_meta(native_models: List["ModelUsageRow"],
+                      pricing_info: Mapping[str, Any]) -> "StatusboardMeta":
     """Describe the local Codex API-equivalent pricing estimate."""
-    coverage = codex_pricing.pricing_coverage(native_models)
+    coverage = codex_pricing.pricing_coverage(
+        native_models, pricing_info.get("prices")
+    )
     return cast("StatusboardMeta", {
         "pricingSource": "openai-api" if coverage else "none",
-        "pricingAsOf": codex_pricing.PRICING_AS_OF if coverage else None,
+        "pricingAsOf": pricing_info.get("asOf") if coverage else None,
         "pricingCoverage": coverage,
         "ccusageReconciledAt": None,
         "ccusageTotalTokens": None,
@@ -159,7 +164,7 @@ def _build_combined_meta(claude_meta: "StatusboardMeta",
     source = "mixed" if len(sources) > 1 else (next(iter(sources)) if sources else "none")
     return cast("StatusboardMeta", {
         "pricingSource": source,
-        "pricingAsOf": codex_pricing.PRICING_AS_OF if codex_meta["pricingSource"] != "none"
+        "pricingAsOf": codex_meta.get("pricingAsOf") if codex_meta["pricingSource"] != "none"
         else claude_meta.get("pricingAsOf"),
         # `None` distinguishes no available price source from a known 0%
         # model coverage figure.
@@ -181,6 +186,31 @@ def _build_payload(scans: List[jsonl_parser.FileScan],
         usage["totals"], usage["models"], usage["daily"], jsonl,
         advanced=advanced,
     )
+
+
+def _mark_unpriced_codex_models(
+    codex_models: List["ModelUsageRow"],
+    payloads: List[Dict[str, Any]],
+    exact_prices: Mapping[str, Any],
+) -> None:
+    """Mark model rows with Codex tokens but no exact published rate.
+
+    This distinguishes unknown pricing from a legitimately free, explicitly
+    zero-priced model. Apply after recovery merging so the combined model rows
+    receive the same signal as the Codex-only breakdown.
+    """
+    unpriced_names = {
+        str(row["modelName"])
+        for row in codex_models
+        if int(row.get("totalTokens", 0) or 0) > 0
+        and row.get("modelName") not in exact_prices
+    }
+    if not unpriced_names:
+        return
+    for payload in payloads:
+        for row in payload.get("models", []):
+            if isinstance(row, dict) and row.get("modelName") in unpriced_names:
+                row["hasUnpricedUsage"] = True
 
 
 def _agent_catalog() -> List["AgentDescriptor"]:
@@ -216,21 +246,39 @@ def build_statusboard(jsonl_root: Optional[Path] = None,
     """
     t0 = time.monotonic()
     print("[1/4] jsonl: scanning Claude Code + Codex sessions ...", file=sys.stderr)
-    claude_scans = jsonl_parser.scan_all(jsonl_root)
-    codex_scans = [] if jsonl_root is not None else codex_parser.scan_all()
+    explicit_cache_path = cache_path is not None
+    cache_path = cache_path or CCUSAGE_CACHE_PATH
+    codex_pricing_cache_path = cache_path.with_name(".openai_pricing_cache.json")
+    # In the normal launcher, ccusage and session scan caches share the
+    # persistent user data directory. Explicit fixture roots stay hermetic
+    # unless the caller also supplied a cache path.
+    scan_cache_path = (
+        cache_path.with_name(".session_scan_cache.sqlite3")
+        if jsonl_root is None or explicit_cache_path else None
+    )
+    if scan_cache_path is None:
+        claude_scans = jsonl_parser.scan_all(jsonl_root)
+    else:
+        claude_scans = jsonl_parser.scan_all(jsonl_root, cache_path=scan_cache_path)
+    if jsonl_root is not None:
+        codex_scans = []
+    elif scan_cache_path is None:
+        codex_scans = codex_parser.scan_all()
+    else:
+        codex_scans = codex_parser.scan_all(cache_path=scan_cache_path)
     t1 = time.monotonic()
 
-    print("[2/4] native usage rollups (pricing from ccusage cache) ...",
+    print("[2/4] native usage rollups (Claude ccusage + Codex OpenAI price caches) ...",
           file=sys.stderr)
-    cache_path = cache_path or CCUSAGE_CACHE_PATH
     pricing_info = reconcile.load_pricing(cache_path)
+    codex_pricing_info = codex_pricing.load_pricing(codex_pricing_cache_path)
     claude_usage = native_usage.native_usage(
         claude_scans, pricing=pricing_info.get("prices") if pricing_info else None)
     # Codex sessions do not include invoices.  Use published OpenAI API rates
     # by token type as an explicitly labelled API-equivalent estimate; unknown
     # internal aliases remain unpriced rather than inheriting Claude rates.
     codex_usage = native_usage.native_usage(
-        codex_scans, pricing=codex_pricing.CODEX_PRICES, fallback_missing=False)
+        codex_scans, pricing=codex_pricing_info["prices"], fallback_missing=False)
     usage = native_usage.merge_usage_rollups([claude_usage, codex_usage])
 
     print("[3/4] advanced analytics ...", file=sys.stderr)
@@ -239,10 +287,45 @@ def build_statusboard(jsonl_root: Optional[Path] = None,
     claude_payload = _build_payload(claude_scans, claude_usage)
     claude_payload["meta"] = _build_meta(pricing_info, claude_usage["models"])
     codex_payload = _build_payload(codex_scans, codex_usage)
-    codex_payload["meta"] = _build_codex_meta(codex_usage["models"])
+    codex_payload["meta"] = _build_codex_meta(
+        codex_usage["models"], codex_pricing_info
+    )
+
+    recovered_claude = None
+    if jsonl_root is None:
+        from collector.recovered_history import (
+            load_recovered_claude,
+            merge_payloads,
+        )
+
+        recovered_claude = load_recovered_claude(
+            cache_path, DEFAULT_OUT, claude_payload, current_all=payload
+        )
+        if recovered_claude is not None:
+            claude_payload = merge_payloads(recovered_claude, claude_payload)
+            payload = merge_payloads(recovered_claude, payload)
+            print(
+                f"[recovery] restored "
+                f"{len(recovered_claude['sessions'])} historical Claude sessions, "
+                f"{recovered_claude['summary']['totalTokens']:,} tokens from "
+                f"{DEFAULT_OUT.name}",
+                file=sys.stderr,
+            )
+
     payload["meta"] = _build_combined_meta(
         claude_payload["meta"], codex_payload["meta"],
         claude_usage["totals"]["totalTokens"], codex_usage["totals"]["totalTokens"],
+    )
+    if recovered_claude is not None:
+        # The archive has no per-model-per-day breakdown for a fresh ccusage
+        # comparison; avoid displaying the current-only delta as a total delta.
+        payload["meta"]["pricingAsOf"] = "mixed"
+
+    # Recovery may add historical Claude model rows to the combined payload;
+    # mark unknown Codex pricing only after that merge, in both model lists.
+    _mark_unpriced_codex_models(
+        codex_usage["models"], [codex_payload, payload],
+        codex_pricing_info["prices"],
     )
     payload["agents"] = _agent_catalog()
     payload["agentData"] = {
@@ -296,10 +379,12 @@ def write_statusboard(out_path: Path, payload: Mapping[str, Any],
     s = payload.get("summary", {})
     meta = payload.get("meta", {})
     top = s.get("mostUsedModel") or {}
+    diff = meta.get("totalTokensDiffPct")
+    diff_label = f"{diff:+.2f}%" if isinstance(diff, (int, float)) else "n/a"
     print(
         f"\n  -> wrote {out_path}\n"
         f"     totalTokens = {s.get('totalTokens'):,}"
-        f" (vs ccusage {meta.get('totalTokensDiffPct')}%)\n"
+        f" (vs ccusage {diff_label})\n"
         f"     totalTasks  = {s.get('totalTasks')}\n"
         f"     totalTime   = {s.get('totalTimeHuman')}\n"
         f"     avgTask     = {s.get('averageTaskHuman')}\n"
@@ -330,15 +415,30 @@ def main() -> int:
     p.add_argument(
         "--reconcile",
         action="store_true",
-        help="Refresh the ccusage cache (serial, up to 5 min) before building",
+        help="Refresh ccusage (serial) and OpenAI rates (in parallel) before building",
     )
     args = p.parse_args()
+    out_path = args.out.expanduser()
+    cache_path = out_path.resolve().parent / ".ccusage_cache.json"
+    codex_pricing_cache_path = cache_path.with_name(".openai_pricing_cache.json")
 
     if args.reconcile:
-        reconcile.refresh(CCUSAGE_CACHE_PATH)
+        # Start the bounded OpenAI docs fetch independently so it can finish
+        # while ccusage spends up to five minutes reconciling. The fetch lives
+        # in a daemon worker and has its own short network timeout.
+        pricing_refresh = threading.Thread(
+            target=codex_pricing.refresh_catalog,
+            args=(codex_pricing_cache_path,),
+            kwargs={"force": True},
+            name="openai-pricing-manual-refresh",
+            daemon=True,
+        )
+        pricing_refresh.start()
+        reconcile.refresh(cache_path)
+        pricing_refresh.join(timeout=codex_pricing.NETWORK_TIMEOUT_SECONDS + 2)
 
-    payload = build_statusboard()
-    write_statusboard(args.out, payload, pretty=args.pretty)
+    payload = build_statusboard(cache_path=cache_path)
+    write_statusboard(out_path, payload, pretty=args.pretty)
 
     if not args.watch:
         return 0
@@ -347,12 +447,22 @@ def main() -> int:
     # are swallowed inside the loop so one bad cycle can't kill it.
     print("[watch] watching Claude Code + Codex session logs ...", file=sys.stderr)
 
-    # Background ccusage reconciler (A3): pricing + cross-check only.
-    reconcile.spawn_reconciler(CCUSAGE_CACHE_PATH)
+    rebuild_lock = threading.Lock()
 
     def rebuild() -> None:
-        payload = build_statusboard()
-        write_statusboard(args.out, payload, pretty=args.pretty)
+        # The file watcher and both background pricing refreshers may wake at
+        # once. Serialize each complete snapshot so an older scan cannot
+        # publish after a newer one.
+        with rebuild_lock:
+            payload = build_statusboard(cache_path=cache_path)
+            write_statusboard(out_path, payload, pretty=args.pretty)
+
+    # Independent background workers: ccusage for Claude reconciliation and
+    # OpenAI's official model pricing catalog for Codex API-equivalent rates.
+    reconcile.spawn_reconciler(cache_path, on_refresh=rebuild)
+    codex_pricing.spawn_catalog_refresher(
+        codex_pricing_cache_path, out_path, on_refresh=rebuild,
+    )
 
     try:
         watch_loop(rebuild, interval=3.0, cooldown=10.0)

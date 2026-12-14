@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import type { ModelStat } from "../types";
-import { formatTokens, formatPct, formatUSD } from "../utils/format";
+import { formatTokens, formatPct } from "../utils/format";
+import { modelCostDisplay } from "../utils/modelCost";
 
 /**
  * Horizontal bar list of model usage.  Hand-rendered bars for tighter
@@ -50,6 +51,7 @@ export function ModelDistribution({ models }: { models: ModelStat[] }) {
                 totalTokens: g.total,
                 cost: g.cost,
                 sharePct: g.share,
+                hasUnpricedUsage: g.hasUnpricedUsage,
               }}
             />
           </li>
@@ -105,8 +107,10 @@ function ModelRow({
   name: string;
   note?: string;
   pct: number;
-  stat: Pick<ModelStat, "totalTokens" | "cost" | "sharePct">;
+  stat: Pick<ModelStat, "totalTokens" | "cost" | "sharePct" | "hasUnpricedUsage">;
 }) {
+  const costDisplay = modelCostDisplay(stat.cost, stat.hasUnpricedUsage);
+
   return (
     <>
       <div className="flex items-baseline justify-between gap-3">
@@ -124,7 +128,17 @@ function ModelRow({
           )}
         </div>
         <div className="flex items-baseline gap-3 shrink-0">
-          <span className="font-mono text-[11px] text-muted">{formatUSD(stat.cost)}</span>
+          <span
+            className="font-mono text-[11px] text-muted"
+            title={costDisplay.title}
+          >
+            {costDisplay.value}
+            {costDisplay.partial && (
+              <span className="ml-1 text-sun" aria-label="partial pricing">
+                partial
+              </span>
+            )}
+          </span>
           <span className="font-mono text-sm text-fg tnum w-16 text-right">
             {formatTokens(stat.totalTokens, 2)}
           </span>
@@ -151,6 +165,7 @@ interface ProviderGroup {
   total: number;
   cost: number;
   share: number;
+  hasUnpricedUsage: boolean;
 }
 
 function groupByProvider(models: ModelStat[]): ProviderGroup[] {
@@ -169,6 +184,7 @@ function groupByProvider(models: ModelStat[]): ProviderGroup[] {
     total: ms.reduce((s, m) => s + m.totalTokens, 0),
     cost: ms.reduce((s, m) => s + m.cost, 0),
     share: grandTotal ? (ms.reduce((s, m) => s + m.totalTokens, 0) / grandTotal) * 100 : 0,
+    hasUnpricedUsage: ms.some((m) => m.hasUnpricedUsage === true),
   }));
   // Biggest providers first.
   return groups.sort((a, b) => b.total - a.total);

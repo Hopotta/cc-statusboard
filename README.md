@@ -223,8 +223,9 @@ that last step is deliberate:
 
 ## Pricing semantics
 
-Unit prices are blended per-model rates (ccusage daily `modelBreakdowns`:
-model cost ÷ model tokens).  Two cases a price table can express:
+Claude unit prices are blended per-model rates (ccusage daily
+`modelBreakdowns`: model cost ÷ model tokens). Two cases its price table can
+express:
 
 - **Explicit $0** — the model appears in the table with cost 0 (free model,
   or absent from ccusage's LiteLLM price list).  Honored as-is: the model
@@ -232,11 +233,50 @@ model cost ÷ model tokens).  Two cases a price table can express:
 - **Absent from the table** — no entry at all.  The model falls back to the
   blended unit price of the priced universe (`priced cost ÷ priced tokens`).
 
+Codex instead uses exact OpenAI model rates; an unknown Codex ID never borrows
+the Claude fallback rate. See [Automatic OpenAI pricing updates](#automatic-openai-pricing-updates).
+
 `meta.pricingCoverage` reports the share of native tokens covered by a
 model-level price, so an estimate like "~$195" can always be read together
 with how much of it is table-priced vs. fallback-estimated.  All dollar
 figures are approximations (±10% or worse on router models) — the UI marks
 every cost with a "~".
+
+For Codex, `hasUnpricedUsage: true` means some token usage lacks an exact
+published model rate. Entirely unpriced model costs display as `—`; a model
+with both priced and unpriced usage displays the estimated cost with a
+`partial` marker. An explicit zero from Claude pricing remains a known zero
+and does not receive this flag.
+
+## Automatic OpenAI pricing updates
+
+Codex uses the exact model IDs in [OpenAI's official Standard pricing
+table](https://developers.openai.com/api/docs/pricing), using its
+short-context input, cached-input, cache-write, and output rates. The
+checked-in exact-rate table is an offline bootstrap, not the discovery list:
+while the dashboard server or collector `--watch` process is running, a
+background worker checks the official catalog at startup and every six hours.
+It discovers newly published IDs from that table automatically; no manual
+model-list update is needed for catalogued public models. This is a
+process-local worker, not an OS background service; an overdue cache is
+checked when the server or watch process next starts. Claude retains its
+existing background ccusage refresh cadence.
+
+If a model observed in Codex logs is absent from both the current catalog and
+the offline bootstrap, the worker probes the official table immediately even
+when the catalog cache is still fresh, then retries every 15 minutes until
+the exact ID appears. Requests are HTTPS-only, bounded to an 8-second timeout
+and 2 MB response. Successful updates replace the JSON cache atomically. If
+the network or parser fails, the last known-good catalog remains in service
+and an expired/unknown catalog is retried after 15 minutes; when there is no
+cache, the checked-in rates still provide offline coverage.
+
+The refresh and any resulting reprice/rebuild run in the background, outside
+the normal rebuild's critical path and independently of ccusage. A rate
+change re-aggregates cached token usage across history; it does not require a
+ccusage scan. The optional collector command
+`python collector/generate_statusboard.py --reconcile` also forces an OpenAI
+catalog refresh while ccusage reconciles.
 
 ## Task counting rule
 

@@ -1,0 +1,18 @@
+[package]
+name = "statusboard-pricing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+statusboard-domain = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

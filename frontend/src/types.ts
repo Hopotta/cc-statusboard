@@ -18,6 +18,8 @@ export interface ModelStat {
   cacheReadTokens?: number;
   cost: number;
   sharePct: number;
+  /** True when some tokens for this model have no published price. */
+  hasUnpricedUsage?: boolean;
 }
 
 export interface TokenTotals {

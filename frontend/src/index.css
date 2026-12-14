@@ -2,127 +2,330 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ==========================================================================
+   Modern Native Desktop Design Tokens & Apple Optical Frosted Glass System
+   - Supports Light / Dark / System via :root color-scheme & [data-theme]
+   - Strict tabular-nums discipline for live numeric telemetry
+   - Standard scrollbar-color + @supports fallback per modern-web-guidance
+   ========================================================================== */
+
+:root {
+  color-scheme: light dark;
+
+  /* Light Theme Surface & Typography Tokens */
+  --bg-desktop: #e6e9ef;
+  --bg-canvas: #f4f5f7;
+  --bg-surface: #ffffff;
+  --bg-subtle: #eceef2;
+  --bg-hover: rgba(15, 23, 42, 0.045);
+  --bg-active: rgba(37, 99, 235, 0.09);
+
+  --border-hairline: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.14);
+  --window-frame-border: rgba(15, 23, 42, 0.14);
+  --window-shadow: 0 18px 48px rgba(15, 23, 42, 0.16), 0 4px 14px rgba(15, 23, 42, 0.08);
+
+  --text-primary: #16181d;
+  --text-secondary: #4b5563;
+  --text-muted: #64748b;
+
+  --accent: #2563eb;
+  --accent-soft: rgba(37, 99, 235, 0.11);
+  --accent-text: #1d4ed8;
+  --semantic-emerald: #059669;
+  --semantic-emerald-soft: rgba(5, 150, 105, 0.12);
+  --semantic-amber: #b45309;
+  --semantic-amber-soft: rgba(217, 119, 6, 0.12);
+  --semantic-rose: #be123c;
+  --semantic-rose-soft: rgba(225, 29, 72, 0.11);
+
+  /* Exact Apple Optical Frosted Glass Spec — Light Mode */
+  --glass-bg: rgba(255, 255, 255, 0.75);
+  --glass-highlight: rgba(255, 255, 255, 0.8);
+  --glass-border: rgba(0, 0, 0, 0.06);
+  --glass-fg: #222222;
+  --glass-fg-secondary: #444444;
+  --glass-fg-hover: #000000;
+  --glass-hover: rgba(0, 0, 0, 0.05);
+  --glass-shadow: 0 10px 30px rgba(15, 23, 42, 0.08), 0 2px 8px rgba(15, 23, 42, 0.04);
+
+  /* Ambient atmospheric gradient behind scrollable canvas for glass vitality */
+  --ambient-mesh:
+    radial-gradient(640px circle at 14% 4%, rgba(37, 99, 235, 0.09), transparent 62%),
+    radial-gradient(540px circle at 84% 12%, rgba(5, 150, 105, 0.07), transparent 60%),
+    radial-gradient(500px circle at 52% 90%, rgba(217, 119, 6, 0.05), transparent 65%);
+
+  /* Scrollbar tokens (>= 3:1 contrast against track) */
+  --scrollbar-thumb: #94a3b8;
+  --scrollbar-track: transparent;
+
+  accent-color: var(--accent);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Dark Theme Surface & Typography Tokens */
+  --bg-desktop: #07080a;
+  --bg-canvas: #0e1014;
+  --bg-surface: #15181f;
+  --bg-subtle: #1c2029;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: rgba(91, 155, 255, 0.14);
+
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --window-frame-border: rgba(255, 255, 255, 0.12);
+  --window-shadow: 0 24px 64px rgba(0, 0, 0, 0.62), 0 6px 18px rgba(0, 0, 0, 0.36);
+
+  --text-primary: #f3f5f8;
+  --text-secondary: #b4bdc9;
+  --text-muted: #8b95a5;
+
+  --accent: #5b9bff;
+  --accent-soft: rgba(91, 155, 255, 0.15);
+  --accent-text: #8ab8ff;
+  --semantic-emerald: #34d399;
+  --semantic-emerald-soft: rgba(52, 211, 153, 0.14);
+  --semantic-amber: #fbbf24;
+  --semantic-amber-soft: rgba(251, 191, 36, 0.14);
+  --semantic-rose: #fb7185;
+  --semantic-rose-soft: rgba(251, 113, 133, 0.14);
+
+  /* Exact Apple Optical Frosted Glass Spec — Dark Mode */
+  --glass-bg: rgba(20, 20, 20, 0.70);
+  --glass-highlight: rgba(255, 255, 255, 0.1);
+  --glass-border: rgba(255, 255, 255, 0.1);
+  --glass-fg: #ffffff;
+  --glass-fg-secondary: #dddddd;
+  --glass-fg-icon: #aaaaaa;
+  --glass-fg-hover: #ffffff;
+  --glass-hover: rgba(255, 255, 255, 0.1);
+  --glass-shadow: 0 14px 40px rgba(0, 0, 0, 0.45), 0 2px 10px rgba(0, 0, 0, 0.25);
+
+  --ambient-mesh:
+    radial-gradient(640px circle at 14% 4%, rgba(91, 155, 255, 0.11), transparent 62%),
+    radial-gradient(540px circle at 84% 12%, rgba(52, 211, 153, 0.08), transparent 60%),
+    radial-gradient(500px circle at 52% 90%, rgba(251, 191, 36, 0.06), transparent 65%);
+
+  --scrollbar-thumb: #475569;
+  --scrollbar-track: transparent;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
 @layer base {
-  html {
-    color-scheme: dark;
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
   }
+
   body {
-    font-feature-settings: "ss01", "cv11";
+    font-family: "Inter", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    background-color: var(--bg-desktop);
+    color: var(--text-primary);
+    font-size: 14px;
+    line-height: 1.5;
+    font-feature-settings: "cv11" 1;
   }
-  /* Tabular figures everywhere — this is a numeric dashboard. */
-  .tnum,
-  .font-mono {
-    font-variant-numeric: tabular-nums;
-    font-feature-settings: "tnum" 1, "ss01" 1;
+
+  :root[data-tauri="true"],
+  :root[data-tauri="true"] body {
+    background-color: transparent !important;
   }
 }
 
-@layer components {
-  /* Hairline rule used between sections and table rows. */
-  .rule {
-    @apply border-ink-700;
-  }
+/* Tabular numbers enforced on all quantitative telemetry */
+.tnum {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
 
-  /* Panel: subtle inner stroke + slightly raised from bg. */
-  .panel {
-    @apply bg-ink-900 rounded-md border border-ink-700;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.02);
-  }
+.mono-id {
+  font-family: "JetBrains Mono", "Noto Sans Mono CJK SC", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
 
-  /* Eyebrow / label: tracked uppercase mono. */
-  .eyebrow {
-    @apply font-mono text-[10px] uppercase tracking-widest2 text-muted;
-  }
+/* ==========================================================================
+   Apple Optical Frosted Glass Surfaces
+   - Real-time blur(20px) saturate(180%)
+   - Never blocked by ancestor filter; lives on sticky/fixed/absolute top layers
+   ========================================================================== */
 
-  /* Big numeric readout (the "telemetry" look). */
-  .readout {
-    @apply font-mono font-semibold tabular-nums text-fg;
-    font-feature-settings: "tnum" 1, "ss01" 1;
-    letter-spacing: -0.02em;
-  }
+.glass-bar {
+  background-color: var(--glass-bg);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  backdrop-filter: blur(20px) saturate(180%);
+  box-shadow:
+    inset 0 1px 0 0 var(--glass-highlight),
+    0 1px 0 0 var(--glass-border);
+  color: var(--glass-fg);
+  transition: background-color 0.3s ease;
+}
 
-  /* Subtle grid background. */
-  .grid-bg {
-    background-image:
-      linear-gradient(to right, rgba(255, 255, 255, 0.018) 1px, transparent 1px),
-      linear-gradient(to bottom, rgba(255, 255, 255, 0.018) 1px, transparent 1px);
-    background-size: 32px 32px;
-  }
+.glass-floating {
+  background-color: var(--glass-bg);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  backdrop-filter: blur(20px) saturate(180%);
+  border: 1px solid var(--glass-border);
+  box-shadow:
+    inset 0 1px 0 0 var(--glass-highlight),
+    var(--glass-shadow);
+  color: var(--glass-fg);
+  transition: background-color 0.3s ease;
+}
 
-  /* Signal "live" dot. */
-  .live-dot {
-    @apply inline-block w-1.5 h-1.5 rounded-full bg-signal;
-    box-shadow: 0 0 0 0 rgba(255, 122, 61, 0.55);
-    animation: live-pulse 2.2s ease-out infinite;
-  }
-  @keyframes live-pulse {
-    0% { box-shadow: 0 0 0 0 rgba(255, 122, 61, 0.55); }
-    70% { box-shadow: 0 0 0 8px rgba(255, 122, 61, 0); }
-    100% { box-shadow: 0 0 0 0 rgba(255, 122, 61, 0); }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .live-dot { animation: none; }
-  }
+.glass-btn {
+  color: var(--glass-fg-secondary);
+  transition: background-color 0.16s cubic-bezier(0.22, 1, 0.36, 1), color 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+}
 
-  /* Heatmap cells: transform is written synchronously from a delegated
-     mouseover listener (see ActivityHeatmap.tsx) so the ripple tracks the
-     cursor with no frame of lag; the curve is a plain ease-out — any
-     overshoot reads as jitter at these small scales. */
-  .heat-cell {
-    transition: transform 130ms cubic-bezier(0.3, 0.7, 0.4, 1);
-  }
-  .heat-cell:hover {
-    position: relative;
-    z-index: 5;
-  }
+.glass-btn:hover {
+  background-color: var(--glass-hover);
+  color: var(--glass-fg-hover);
+}
 
-  /* Soft spotlight that tracks the cursor across the heatmap grid.
-     Position is fed via --mx / --my custom properties from JS. */
-  .heat-scope {
-    position: relative;
-  }
-  .heat-scope::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    background: radial-gradient(
-      110px circle at var(--mx, -999px) var(--my, -999px),
-      rgba(255, 122, 61, 0.07),
-      transparent 70%
-    );
-  }
+.glass-btn[data-active="true"] {
+  background-color: var(--glass-hover);
+  color: var(--glass-fg-hover);
+}
 
-  /* Tasks hour-of-day bars: brighten and glow toward the cursor on hover,
-     growing from the baseline (items-end) instead of the bar's middle.
-     The hover target is the full-height column (.task-col) so short bars
-     are still easy to hit; the effect itself stays on the bar. */
-  .task-bar {
-    transition: transform 0.15s ease, background-color 0.15s ease,
-      box-shadow 0.15s ease;
-    transform-origin: bottom;
+/* Windows Native Caption Buttons */
+.win-caption-btn {
+  width: 44px;
+  height: 38px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--glass-fg-secondary);
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.win-caption-btn:hover {
+  background-color: var(--glass-hover);
+  color: var(--glass-fg-hover);
+}
+
+.win-caption-close:hover {
+  background-color: #e81123;
+  color: #ffffff;
+}
+
+/* Elevated flat native surfaces (restrained, no nested card cages) */
+.surface-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+}
+
+.canvas-ambient {
+  background-color: var(--bg-canvas);
+  background-image: var(--ambient-mesh);
+}
+
+/* Native <dialog> Glass Slide-Over Drawer */
+dialog.glass-drawer-dialog {
+  margin: 0;
+  margin-left: auto;
+  padding: 0;
+  width: min(520px, 94vw);
+  height: 100vh;
+  max-height: 100vh;
+  max-width: none;
+  border: none;
+  border-left: 1px solid var(--glass-border);
+  background-color: var(--glass-bg);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  backdrop-filter: blur(20px) saturate(180%);
+  box-shadow:
+    inset 1px 0 0 0 var(--glass-highlight),
+    var(--glass-shadow);
+  color: var(--glass-fg);
+  overflow: hidden;
+}
+
+dialog.glass-drawer-dialog::backdrop {
+  background-color: rgba(8, 10, 14, 0.28);
+  -webkit-backdrop-filter: blur(3px);
+  backdrop-filter: blur(3px);
+}
+
+/* Native <dialog> Centered Floating Settings Modal */
+dialog.glass-modal-dialog {
+  margin: auto;
+  padding: 0;
+  width: min(860px, 92vw);
+  height: min(620px, 86vh);
+  max-width: none;
+  max-height: none;
+  border-radius: 16px;
+  border: 1px solid var(--glass-border);
+  background-color: var(--glass-bg);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  backdrop-filter: blur(20px) saturate(180%);
+  box-shadow:
+    inset 0 1px 0 0 var(--glass-highlight),
+    var(--glass-shadow);
+  color: var(--glass-fg);
+  overflow: hidden;
+}
+
+dialog.glass-modal-dialog::backdrop {
+  background-color: rgba(8, 10, 14, 0.34);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+}
+
+/* Standard Scrollbars (no transition on scrollbar-color to prevent WebKit flicker) */
+.desktop-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  .desktop-scroll {
+    scrollbar-width: auto;
   }
-  .task-col:hover .task-bar {
-    position: relative;
-    z-index: 5;
-    transform: scaleY(1.08);
-    background-color: rgba(255, 122, 61, 1);
-    box-shadow: 0 0 0 1px rgba(230, 233, 239, 0.4), 0 0 10px rgba(255, 122, 61, 0.45);
+  .desktop-scroll::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
   }
+  .desktop-scroll::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+  .desktop-scroll::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 9999px;
+  }
+}
+
+/* Heatmap Cell Micro-Response */
+.heat-tile {
+  transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.14s ease;
+}
+
+.heat-tile:hover {
+  transform: scale(1.22);
+  position: relative;
+  z-index: 4;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .heat-cell,
-  .heat-cell:hover,
-  .task-bar,
-  .task-col:hover .task-bar {
+  body,
+  .glass-bar,
+  .glass-floating,
+  .glass-btn,
+  .win-caption-btn,
+  .surface-card,
+  .canvas-ambient,
+  .heat-tile {
     transition: none !important;
+  }
+  .heat-tile:hover {
     transform: none !important;
   }
 }
-
-/* Custom scrollbar so the dark theme stays consistent. */
-::-webkit-scrollbar { width: 10px; height: 10px; }
-::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: #1B1F26; border-radius: 6px; }
-::-webkit-scrollbar-thumb:hover { background: #2C333E; }

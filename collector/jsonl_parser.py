@@ -4,9 +4,10 @@ jsonl_parser.py
 
 Parses Claude Code session JSONL files under `~/.claude/projects/`.
 
-Every file is read exactly ONCE per rebuild (`scan_all`); the resulting
-`FileScan` objects feed the task/time rollup (`summarize`), the project
-rollup (`project_rollup`) and the advanced analytics in `advanced.py`.
+Each file is read once when first seen or changed. Unchanged session results
+are reused from the persistent scan cache; the resulting `FileScan` objects
+feed the task/time rollup (`summarize`), project rollup (`project_rollup`)
+and advanced analytics in `advanced.py`.
 
 Schema (per line, only the fields we care about):
     {
@@ -44,6 +45,8 @@ CLAUDE_PROJECTS_DIR = Path(os.path.expanduser("~/.claude/projects"))
 # How long can a single "active task" be before we assume the user stepped away?
 # Spec: cap each task at 2h to avoid counting idle wall-clock as work time.
 MAX_TASK_DURATION_SECONDS = 2 * 60 * 60
+# Bump when the facts stored in FileScan change meaning or shape.
+SCAN_CACHE_PARSER_VERSION = 1
 
 
 def iter_jsonl_files(root: Optional[Path] = None) -> Iterable[Path]:
@@ -196,14 +199,17 @@ class FileScan:
     task_dts: List[datetime] = field(default_factory=list)
     tool_counts: Counter = field(default_factory=Counter)
     user_texts: List[str] = field(default_factory=list)     # main files only
+    # Prompt classifications can be cached without retaining raw prompt text.
+    prompt_category_counts: Counter = field(default_factory=Counter)
     timeline_events: Optional[List[Dict[str, Any]]] = None  # recent sessions only
     first_ts: Optional[str] = None
     last_ts: Optional[str] = None
 
 
 def scan_all(root: Optional[Path] = None,
-             timeline_sessions: int = 10) -> List[FileScan]:
-    """Single pass over all JSONL files under `root` (default ~/.claude/projects)."""
+             timeline_sessions: int = 10,
+             *, cache_path: Optional[Path] = None) -> List[FileScan]:
+    """Load unchanged sessions from cache and scan changed Claude JSONL files."""
     files = list(iter_jsonl_files(root))
     mtimes: Dict[Path, float] = {}
     for p in files:
@@ -217,12 +223,21 @@ def scan_all(root: Optional[Path] = None,
     timeline_set = set(
         sorted(main_files, key=lambda p: mtimes[p], reverse=True)[:timeline_sessions]
     )
-    scans: List[FileScan] = []
-    for p in files:
-        scans.append(
-            _scan_file(p, mtimes[p], want_timeline=p in timeline_set)
+    if cache_path is not None:
+        from .scan_cache import scan_files
+
+        return scan_files(
+            files,
+            cache_path=cache_path,
+            source="claude",
+            parser_version=SCAN_CACHE_PARSER_VERSION,
+            timeline_paths=timeline_set,
+            scan_one=lambda p, mtime, want: _scan_file(p, mtime, want),
         )
-    return scans
+    return [
+        _scan_file(p, mtimes[p], want_timeline=p in timeline_set)
+        for p in files
+    ]
 
 
 def _scan_file(path: Path, mtime: float, want_timeline: bool) -> FileScan:

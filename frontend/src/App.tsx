@@ -1,418 +1,697 @@
-import { useMemo, useState } from "react";
-import { useStatusboard } from "./hooks/useStatusboard";
-import { HeroReadout } from "./components/HeroReadout";
-import { StatTile } from "./components/StatTile";
-import { ActivityHeatmap } from "./components/ActivityHeatmap";
-import { TokenTrend } from "./components/TokenTrend";
-import { ModelDistribution } from "./components/ModelDistribution";
-import { TasksPanel } from "./components/TasksPanel";
-import { ProjectTable } from "./components/ProjectTable";
-import { SessionTable } from "./components/SessionTable";
-import { ToolUsage } from "./components/ToolUsage";
-import { PromptCategories } from "./components/PromptCategories";
-import { ModelEfficiency } from "./components/ModelEfficiency";
-import { WorkflowTimeline } from "./components/WorkflowTimeline";
-import { formatSeconds, formatTokens, formatUSD, formatPct, relativeTime } from "./utils/format";
-import { utcISODate, formatDateTimeEn, formatTimeEn } from "./utils/date";
-import { connectedAgentIds, selectAgentData } from "./utils/agentData";
-import type { AgentDescriptor } from "./types";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AGENT_PROFILES,
+  DATA_DATE_BOUNDS,
+  INITIAL_RATE_CATALOG,
+  SAMPLE_SESSIONS,
+  computeDataset,
+} from "./prototype/mockData";
+import { computeDatasetFromSnapshot } from "./prototype/datasetEngine";
+import {
+  getInitialPricingSyncMeta,
+  isDailySyncDue,
+  loadStoredPricingCache,
+  syncRemotePricingCatalog,
+  type PricingSyncMeta,
+} from "./prototype/pricingSync";
+import { isTauriRuntime, listenSnapshotUpdates, tauriApi } from "./prototype/tauriBridge";
+import { getDict, type Locale } from "./prototype/i18n";
+import type {
+  AgentId,
+  AgentProfile,
+  CustomDateRange,
+  ModelRateCard,
+  PersistedAppSettings,
+  PrototypeScheme,
+  RefreshSettings,
+  ResolvedTheme,
+  TelemetrySnapshot,
+  ThemePreference,
+  TimeRange,
+  WindowFrameMode,
+} from "./prototype/types";
+import {
+  RefreshIcon,
+  WinCloseIcon,
+  WinMaximizeIcon,
+  WinMinimizeIcon,
+} from "./prototype/icons";
+import { ErrorBoundary } from "./prototype/components/ErrorBoundary";
+import { PricingOverrideDrawer } from "./prototype/components/Drawers";
+import { SettingsModal } from "./prototype/components/SettingsModal";
+import { SchemeA } from "./prototype/schemes/SchemeA";
+import { SchemeB } from "./prototype/schemes/SchemeB";
+import { SchemeC } from "./prototype/schemes/SchemeC";
+
+const DEFAULT_CONNECTED_IDS = AGENT_PROFILES.filter(
+  (a) => a.state !== "not_detected",
+).map((a) => a.id);
+
+function useSystemTheme(): ResolvedTheme {
+  const [sys, setSys] = useState<ResolvedTheme>(() =>
+    typeof window !== "undefined" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches
+      ? "dark"
+      : "light",
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const listener = (e: MediaQueryListEvent) => setSys(e.matches ? "dark" : "light");
+    mq.addEventListener("change", listener);
+    return () => mq.removeEventListener("change", listener);
+  }, []);
+
+  return sys;
+}
+
+function StatusboardShell() {
+  const inTauri = useMemo(() => isTauriRuntime(), []);
+  const systemTheme = useSystemTheme();
+  const [locale, setLocale] = useState<Locale>("zh-CN");
+  const t = useMemo(() => getDict(locale), [locale]);
+
+  const [themePref, setThemePref] = useState<ThemePreference>("system");
+  const resolvedTheme: ResolvedTheme = themePref === "system" ? systemTheme : themePref;
+
+  const [scheme, setScheme] = useState<PrototypeScheme>("B");
+  const [frameMode, setFrameMode] = useState<WindowFrameMode>("win10_composited");
+  const [isMaximized, setIsMaximized] = useState(false);
+
+  const [liveSnapshot, setLiveSnapshot] = useState<TelemetrySnapshot | null>(null);
+  const [range, setRange] = useState<TimeRange>("90d");
+  const [customRange, setCustomRange] = useState<CustomDateRange>({
+    start: "2026-11-15",
+    end: DATA_DATE_BOUNDS.max,
+  });
+
+  const activeAgents: AgentProfile[] = useMemo(
+    () => (liveSnapshot ? liveSnapshot.agents : AGENT_PROFILES),
+    [liveSnapshot],
+  );
+
+  const connectedAgentIds = useMemo(() => {
+    const list = activeAgents
+      .filter((a) => a.state !== "not_detected")
+      .map((a) => a.id);
+    return list.length > 0 ? list : activeAgents.map((a) => a.id);
+  }, [activeAgents]);
+
+  const [selectedAgents, setSelectedAgents] = useState<Set<AgentId>>(
+    () => new Set<AgentId>(DEFAULT_CONNECTED_IDS),
+  );
+  const initializedAgentsRef = useRef(false);
+
+  const [projectFilter, setProjectFilter] = useState<string | null>(null);
+  const [catalog, setCatalog] = useState<Record<string, ModelRateCard>>(() => {
+    const cached = loadStoredPricingCache();
+    return cached ? { ...INITIAL_RATE_CATALOG, ...cached.remoteRates } : INITIAL_RATE_CATALOG;
+  });
+  const [pricingSyncMeta, setPricingSyncMeta] = useState<PricingSyncMeta>(getInitialPricingSyncMeta);
+  const [pricingSyncing, setPricingSyncing] = useState(false);
+  const [pricingModelId, setPricingModelId] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const [refreshSettings, setRefreshSettings] = useState<RefreshSettings>({
+    mode: "smart",
+    intervalSeconds: 5,
+    trayEcoMode: true,
+    autostart: false,
+    closeBehavior: "tray",
+    approxUsdPrefix: true,
+    autoDailyPricingSync: true,
+    customPaths: {},
+  });
+
+  const bootstrappedRef = useRef(false);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", resolvedTheme);
+    document.documentElement.lang = locale;
+    if (inTauri) {
+      document.documentElement.setAttribute("data-tauri", "true");
+    }
+  }, [resolvedTheme, locale, inTauri]);
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 3200);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  // Bootstrap native Tauri v2 state (<300ms cache-first) & subscribe to background scan updates
+  useEffect(() => {
+    if (!inTauri) return;
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+
+    const applySnapshot = (snap: TelemetrySnapshot) => {
+      if (cancelled) return;
+      setLiveSnapshot(snap);
+      if (!initializedAgentsRef.current) {
+        initializedAgentsRef.current = true;
+        const connected = snap.agents
+          .filter((a) => a.state !== "not_detected")
+          .map((a) => a.id);
+        if (connected.length > 0) {
+          setSelectedAgents(new Set<AgentId>(connected));
+        }
+      }
+      if (snap.maxDate) {
+        setCustomRange((prev) => ({
+          start: prev.start <= snap.maxDate ? prev.start : snap.minDate,
+          end: snap.maxDate,
+        }));
+      }
+    };
+
+    void (async () => {
+      try {
+        unlisten = await listenSnapshotUpdates((snap) => {
+          setRefreshing(false);
+          applySnapshot(snap);
+        });
+        const boot = await tauriApi.getBootstrapState();
+        if (cancelled) return;
+        setFrameMode(boot.frameMode);
+        setLocale(boot.settings.locale === "en-US" ? "en-US" : "zh-CN");
+        setScheme(boot.settings.scheme);
+        setThemePref(boot.settings.theme);
+        setRefreshSettings({
+          mode: boot.settings.mode,
+          intervalSeconds: boot.settings.intervalSeconds,
+          trayEcoMode: boot.settings.trayEcoMode,
+          autostart: boot.settings.autostart,
+          closeBehavior: boot.settings.closeBehavior,
+          approxUsdPrefix: boot.settings.approxUsdPrefix,
+          autoDailyPricingSync: boot.settings.autoDailyPricingSync,
+          customPaths: boot.settings.customPaths ?? {},
+        });
+        if (Object.keys(boot.catalog).length > 0) {
+          setCatalog(boot.catalog);
+        }
+        setPricingSyncMeta(boot.pricingSyncMeta);
+        if (boot.snapshot) {
+          applySnapshot(boot.snapshot);
+        } else {
+          setRefreshing(true);
+        }
+        const maxState = await tauriApi.windowIsMaximized();
+        if (!cancelled) setIsMaximized(maxState);
+        bootstrappedRef.current = true;
+      } catch (err) {
+        console.error("Bootstrap IPC failed:", err);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, [inTauri]);
+
+  // Persist user settings atomically whenever changed in Tauri mode
+  const persistSettings = useCallback(
+    (next: {
+      locale?: Locale;
+      scheme?: PrototypeScheme;
+      theme?: ThemePreference;
+      refresh?: RefreshSettings;
+    }) => {
+      if (!inTauri || !bootstrappedRef.current) return;
+      const merged: PersistedAppSettings = {
+        schemaVersion: 2,
+        locale: next.locale ?? locale,
+        scheme: next.scheme ?? scheme,
+        theme: next.theme ?? themePref,
+        ...(next.refresh ?? refreshSettings),
+      };
+      void tauriApi.saveSettings(merged).catch((err) => {
+        console.error("Failed persisting settings:", err);
+      });
+    },
+    [inTauri, locale, scheme, themePref, refreshSettings],
+  );
+
+  const handleLocaleChange = useCallback(
+    (next: Locale) => {
+      setLocale(next);
+      persistSettings({ locale: next });
+    },
+    [persistSettings],
+  );
+
+  const handleSchemeChange = useCallback(
+    (next: PrototypeScheme) => {
+      setScheme(next);
+      persistSettings({ scheme: next });
+    },
+    [persistSettings],
+  );
+
+  const handleThemeChange = useCallback(
+    (next: ThemePreference) => {
+      setThemePref(next);
+      persistSettings({ theme: next });
+    },
+    [persistSettings],
+  );
+
+  const handleRefreshSettingsChange = useCallback(
+    (next: RefreshSettings) => {
+      setRefreshSettings(next);
+      persistSettings({ refresh: next });
+    },
+    [persistSettings],
+  );
+
+  const triggerSync = useCallback(async () => {
+    setRefreshing(true);
+    if (inTauri) {
+      try {
+        const snap = await tauriApi.triggerRefresh();
+        if (snap) setLiveSnapshot(snap);
+        showToast(t.syncDoneToast);
+      } catch (err) {
+        showToast(String(err));
+      } finally {
+        setRefreshing(false);
+      }
+      return;
+    }
+    window.setTimeout(() => {
+      setRefreshing(false);
+      showToast(t.syncDoneToast);
+    }, 320);
+  }, [inTauri, showToast, t.syncDoneToast]);
+
+  const handleSyncPricing = useCallback(
+    async (silent = false) => {
+      setPricingSyncing(true);
+      try {
+        if (inTauri) {
+          const res = await tauriApi.syncRemotePricing();
+          setCatalog(res.catalog);
+          setPricingSyncMeta(res.meta);
+          if (!silent) {
+            showToast(res.offlineFallback ? t.priceOfflineToast : t.priceUpdateToast);
+          }
+          return;
+        }
+        const res = await syncRemotePricingCatalog(catalog);
+        setCatalog(res.catalog);
+        setPricingSyncMeta(res.meta);
+        if (!silent) {
+          showToast(res.offlineFallback ? t.priceOfflineToast : t.priceUpdateToast);
+        }
+      } finally {
+        setPricingSyncing(false);
+      }
+    },
+    [inTauri, catalog, showToast, t.priceOfflineToast, t.priceUpdateToast],
+  );
+
+  // Daily automatic pricing catalog sync (once per 24h when enabled)
+  useEffect(() => {
+    if (!refreshSettings.autoDailyPricingSync) return;
+    if (isDailySyncDue(pricingSyncMeta)) {
+      void handleSyncPricing(true);
+    }
+    const timer = window.setInterval(() => {
+      if (isDailySyncDue(pricingSyncMeta)) {
+        void handleSyncPricing(true);
+      }
+    }, 60 * 60 * 1000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshSettings.autoDailyPricingSync]);
+
+  // Global desktop keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "r") {
+        e.preventDefault();
+        void triggerSync();
+      } else if ((e.ctrlKey || e.metaKey) && e.key === ",") {
+        e.preventDefault();
+        setSettingsOpen((v) => !v);
+      } else if (e.altKey && e.key === "1") {
+        e.preventDefault();
+        handleSchemeChange("A");
+      } else if (e.altKey && e.key === "2") {
+        e.preventDefault();
+        handleSchemeChange("B");
+      } else if (e.altKey && e.key === "3") {
+        e.preventDefault();
+        handleSchemeChange("C");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [triggerSync, handleSchemeChange]);
+
+  const dataset = useMemo(() => {
+    if (liveSnapshot) {
+      return computeDatasetFromSnapshot(
+        liveSnapshot,
+        selectedAgents,
+        range,
+        catalog,
+        scheme === "C" ? projectFilter : null,
+        customRange,
+      );
+    }
+    return computeDataset(
+      selectedAgents,
+      range,
+      catalog,
+      scheme === "C" ? projectFilter : null,
+      customRange,
+    );
+  }, [liveSnapshot, selectedAgents, range, catalog, scheme, projectFilter, customRange]);
+
+  const handleToggleAgent = useCallback((id: AgentId) => {
+    setSelectedAgents((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        if (next.size > 1) next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleSelectAllAgents = useCallback(() => {
+    setSelectedAgents(new Set<AgentId>(connectedAgentIds));
+  }, [connectedAgentIds]);
+
+  const handleFocusSingleAgent = useCallback((id: AgentId) => {
+    setSelectedAgents(new Set<AgentId>([id]));
+  }, []);
+
+  const handleSavePricing = useCallback(
+    async (modelId: string, next: ModelRateCard) => {
+      if (inTauri) {
+        try {
+          const updated = await tauriApi.savePricingOverride(next);
+          setCatalog(updated);
+          showToast(`${modelId} · ${t.pricingSavedToast}`);
+          return;
+        } catch (err) {
+          showToast(String(err));
+          return;
+        }
+      }
+      setCatalog((prev) => ({ ...prev, [modelId]: next }));
+      showToast(`${modelId} · ${t.pricingSavedToast}`);
+    },
+    [inTauri, showToast, t.pricingSavedToast],
+  );
+
+  const handleRebuildCache = useCallback(async () => {
+    if (!inTauri) {
+      showToast(t.rebuildCacheToast);
+      return;
+    }
+    setRefreshing(true);
+    try {
+      const snap = await tauriApi.rebuildCache();
+      if (snap) setLiveSnapshot(snap);
+      showToast(t.rebuildCacheToast);
+    } catch (err) {
+      showToast(String(err));
+    } finally {
+      setRefreshing(false);
+    }
+  }, [inTauri, showToast, t.rebuildCacheToast]);
+
+  const handleExportDiagnostics = useCallback(async () => {
+    if (!inTauri) {
+      showToast(t.exportDiagnosticsToast);
+      return;
+    }
+    try {
+      const res = await tauriApi.exportDiagnostics();
+      showToast(`${t.exportDiagnosticsToast} → ${res.path}`);
+    } catch (err) {
+      showToast(String(err));
+    }
+  }, [inTauri, showToast, t.exportDiagnosticsToast]);
+
+  const handleMinimize = useCallback(() => {
+    if (inTauri) {
+      void tauriApi.windowMinimize();
+    } else {
+      showToast(t.trayNotice);
+    }
+  }, [inTauri, showToast, t.trayNotice]);
+
+  const handleToggleMaximize = useCallback(async () => {
+    if (inTauri) {
+      const next = await tauriApi.windowToggleMaximize();
+      setIsMaximized(next);
+    } else {
+      setIsMaximized((v) => !v);
+    }
+  }, [inTauri]);
+
+  const handleCloseWindow = useCallback(() => {
+    if (inTauri) {
+      void tauriApi.windowClose();
+    } else {
+      showToast(t.trayNotice);
+    }
+  }, [inTauri, showToast, t.trayNotice]);
+
+  // Windows 11 native DWM already supplies hardware rounded corners + shadow;
+  // Windows 10 transparent composited mode draws the rounded container + subtle rim.
+  const useNativeDwm = inTauri && frameMode === "win11_dwm";
+  const frameRadius = isMaximized || useNativeDwm ? "0px" : "10px";
+  const outerPadding = isMaximized || useNativeDwm ? "0px" : inTauri ? "4px" : "8px";
+
+  const statusText = refreshing
+    ? t.syncing
+    : liveSnapshot
+      ? `${t.syncIdle} · ${liveSnapshot.scanDurationMs}ms`
+      : t.syncIdle;
+
+  return (
+    <div
+      className="flex h-screen w-screen flex-col overflow-hidden"
+      style={{
+        padding: outerPadding,
+        backgroundColor: inTauri ? "transparent" : "var(--bg-desktop)",
+        transition: "padding 0.2s cubic-bezier(0.22, 1, 0.36, 1)",
+      }}
+    >
+      {/* Frameless Rounded Window Shell (Win10/11 auto-adapted; maximized -> square) */}
+      <div
+        className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+        style={{
+          borderRadius: frameRadius,
+          border: isMaximized || useNativeDwm ? "none" : "1px solid var(--window-frame-border)",
+          boxShadow: isMaximized || useNativeDwm ? "none" : "var(--window-shadow)",
+          backgroundColor: "var(--bg-canvas)",
+          transition: "border-radius 0.2s cubic-bezier(0.22, 1, 0.36, 1)",
+        }}
+      >
+        {/* Minimal 38px Frameless Titlebar */}
+        <header
+          data-tauri-drag-region
+          className="glass-bar z-40 flex h-[38px] shrink-0 select-none items-center justify-between pl-4"
+          onDoubleClick={() => void handleToggleMaximize()}
+        >
+          <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-3">
+            <span
+              data-tauri-drag-region
+              className="text-[13.5px] font-semibold tracking-tight"
+              style={{ color: "var(--glass-fg)" }}
+            >
+              {t.appName}
+            </span>
+            <span
+              data-tauri-drag-region
+              className="tnum text-[11.5px]"
+              style={{ color: "var(--text-muted)" }}
+            >
+              {statusText}
+            </span>
+          </div>
+
+          <div className="flex items-center">
+            <div className="mr-1.5 flex items-center gap-0.5">
+              <button
+                type="button"
+                onClick={() => void triggerSync()}
+                title={t.refreshTooltip}
+                aria-label={t.refreshTooltip}
+                className="glass-btn inline-flex h-7 w-7 items-center justify-center rounded-md"
+              >
+                <RefreshIcon
+                  size={14}
+                  style={{
+                    transform: refreshing ? "rotate(180deg)" : "rotate(0deg)",
+                    transition: "transform 0.35s ease",
+                  }}
+                />
+              </button>
+            </div>
+
+            <div className="flex items-center" style={{ borderLeft: "1px solid var(--glass-border)" }}>
+              <button
+                type="button"
+                aria-label={t.minimizeTooltip}
+                title={t.minimizeTooltip}
+                onClick={handleMinimize}
+                className="win-caption-btn"
+              >
+                <WinMinimizeIcon />
+              </button>
+              <button
+                type="button"
+                aria-label={isMaximized ? t.restoreTooltip : t.maximizeTooltip}
+                title={isMaximized ? t.restoreTooltip : t.maximizeTooltip}
+                onClick={() => void handleToggleMaximize()}
+                className="win-caption-btn"
+              >
+                <WinMaximizeIcon maximized={isMaximized} />
+              </button>
+              <button
+                type="button"
+                aria-label={t.closeTooltip}
+                title={t.closeTooltip}
+                onClick={handleCloseWindow}
+                className="win-caption-btn win-caption-close"
+              >
+                <WinCloseIcon />
+              </button>
+            </div>
+          </div>
+        </header>
+
+        {/* Active Workspace Layout */}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          {scheme === "A" && (
+            <SchemeA
+              dataset={dataset}
+              agents={activeAgents}
+              selectedAgents={selectedAgents}
+              onToggleAgent={handleToggleAgent}
+              onSelectAllAgents={handleSelectAllAgents}
+              range={range}
+              customRange={customRange}
+              onRangeChange={setRange}
+              onCustomRangeApply={setCustomRange}
+              catalog={catalog}
+              t={t}
+              locale={locale}
+              approxUsd={refreshSettings.approxUsdPrefix}
+              onOpenPricing={setPricingModelId}
+              onOpenSettings={() => setSettingsOpen(true)}
+            />
+          )}
+          {scheme === "B" && (
+            <SchemeB
+              dataset={dataset}
+              agents={activeAgents}
+              selectedAgents={selectedAgents}
+              onToggleAgent={handleToggleAgent}
+              onSelectAllAgents={handleSelectAllAgents}
+              range={range}
+              customRange={customRange}
+              onRangeChange={setRange}
+              onCustomRangeApply={setCustomRange}
+              catalog={catalog}
+              t={t}
+              locale={locale}
+              approxUsd={refreshSettings.approxUsdPrefix}
+              onOpenPricing={setPricingModelId}
+              onOpenSettings={() => setSettingsOpen(true)}
+            />
+          )}
+          {scheme === "C" && (
+            <SchemeC
+              dataset={dataset}
+              agents={activeAgents}
+              allSessions={liveSnapshot ? liveSnapshot.sessions : SAMPLE_SESSIONS}
+              selectedAgents={selectedAgents}
+              onFocusSingleAgent={handleFocusSingleAgent}
+              onSelectAllAgents={handleSelectAllAgents}
+              projectFilter={projectFilter}
+              onProjectFilterChange={setProjectFilter}
+              range={range}
+              customRange={customRange}
+              onRangeChange={setRange}
+              onCustomRangeApply={setCustomRange}
+              catalog={catalog}
+              t={t}
+              locale={locale}
+              approxUsd={refreshSettings.approxUsdPrefix}
+              onOpenPricing={setPricingModelId}
+              onOpenSettings={() => setSettingsOpen(true)}
+            />
+          )}
+        </div>
+
+        {/* Floating Apple Frosted Glass Toast */}
+        {toast && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="glass-floating fixed bottom-5 left-1/2 z-50 -translate-x-1/2 rounded-full px-4 py-2 text-[12.5px] font-medium"
+          >
+            {toast}
+          </div>
+        )}
+      </div>
+
+      {/* Pricing Override Glass Drawer */}
+      <PricingOverrideDrawer
+        modelId={pricingModelId}
+        rateCard={pricingModelId ? catalog[pricingModelId] : undefined}
+        t={t}
+        onClose={() => setPricingModelId(null)}
+        onSave={(id, next) => void handleSavePricing(id, next)}
+      />
+
+      {/* Centered Floating Settings Modal with Left Secondary Menu */}
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        locale={locale}
+        onLocaleChange={handleLocaleChange}
+        t={t}
+        scheme={scheme}
+        onSchemeChange={handleSchemeChange}
+        theme={themePref}
+        onThemeChange={handleThemeChange}
+        refresh={refreshSettings}
+        onRefreshChange={handleRefreshSettingsChange}
+        models={dataset.models}
+        agents={activeAgents}
+        pricingSyncMeta={pricingSyncMeta}
+        pricingSyncing={pricingSyncing}
+        onSyncPricing={() => void handleSyncPricing(false)}
+        onOpenPricing={setPricingModelId}
+        onRebuildCache={() => void handleRebuildCache()}
+        onExportDiagnostics={() => void handleExportDiagnostics()}
+        onNotify={showToast}
+      />
+    </div>
+  );
+}
 
 export default function App() {
-  const { data, loading, error, lastUpdated, reload, staleSince } =
-    useStatusboard(5000);
-  const [selectedAgents, setSelectedAgents] = useState<Set<string> | null>(null);
-  const agents = data?.agents ?? legacyAgents;
-  const effectiveSelected = selectedAgents ?? new Set(agents.map((agent) => agent.id));
-  const visibleData = data ? selectAgentData(data, effectiveSelected) : null;
-  const selectedConnected = data
-    ? connectedAgentIds(data).filter((id) => effectiveSelected.has(id))
-    : [];
-  const selectedLabels = agents
-    .filter((agent) => selectedConnected.includes(agent.id))
-    .map((agent) => agent.label);
-  const allConnectedSelected = data && selectedConnected.length === connectedAgentIds(data).length;
-  const heroTitle = allConnectedSelected
-    ? "Agent Statusboard"
-    : selectedLabels.length === 1
-      ? `${selectedLabels[0]} Statusboard`
-      : selectedLabels.length > 1
-        ? "Selected Agents Statusboard"
-        : "No connected agent selected";
-  const heroSource = allConnectedSelected
-    ? "Claude JSONL + Codex JSONL · mixed estimates"
-    : selectedLabels.length === 1 && selectedLabels[0] === "Codex"
-      ? "Codex session JSONL · OpenAI API-equivalent"
-      : selectedLabels.length === 1
-        ? "Claude session JSONL · ccusage pricing"
-        : "Select a connected source";
-  const pricingSource = visibleData?.meta?.pricingSource ?? "none";
-  const costHint = pricingSource === "openai-api"
-    ? "API-equivalent estimate from published OpenAI token-type rates; Codex plan usage is not an API invoice."
-    : pricingSource === "mixed"
-      ? "Claude uses ccusage-derived estimates; Codex uses published OpenAI API-equivalent rates. This is not a combined invoice."
-      : pricingSource === "ccusage"
-        ? "Estimated: blended per-model rates derived from ccusage (LiteLLM); a rough reference, not a bill."
-        : "This selected source has no local pricing adapter yet.";
-
-  // Today vs yesterday token usage (daily rows are UTC-keyed; the heatmap
-  // uses the same lookup convention).
-  const today = useMemo(() => {
-    if (!visibleData) return null;
-    const byDate = new Map(visibleData.dailyActivity.map((d) => [d.date, d]));
-    const todayRow = byDate.get(utcISODate(new Date()));
-    const yCursor = new Date();
-    yCursor.setUTCDate(yCursor.getUTCDate() - 1);
-    const yesterdayRow = byDate.get(utcISODate(yCursor));
-    return { todayRow, yesterdayRow };
-  }, [visibleData]);
-
   return (
-    <div className="min-h-screen bg-ink-950 text-fg">
-      {/* Top nav strip */}
-      <TopBar
-        lastUpdated={lastUpdated}
-        onReload={reload}
-        loading={loading}
-        error={error}
-        staleSince={staleSince}
-      />
-
-      <main className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-8 sm:py-12 flex flex-col gap-8">
-        {error && !data && (
-          <ErrorBanner message={error} />
-        )}
-        {!data ? (
-          <LoadingState />
-        ) : (
-          <>
-            <HeroReadout
-              totalTokens={visibleData?.summary.totalTokens ?? 0}
-              cost={visibleData?.tokens.cost ?? 0}
-              generatedAt={data.generatedAt}
-              title={heroTitle}
-              source={heroSource}
-              showCost={pricingSource !== "none"}
-              costHint={costHint}
-              agents={agents}
-              selectedAgents={effectiveSelected}
-              onSelectedAgentsChange={setSelectedAgents}
-            />
-
-            {!visibleData ? (
-              <NoConnectedAgent />
-            ) : (
-              <DashboardBody data={visibleData} today={today} />
-            )}
-          </>
-        )}
-      </main>
-    </div>
-  );
-}
-
-function DashboardBody({ data, today }: { data: NonNullable<ReturnType<typeof selectAgentData>>; today: { todayRow: typeof data.dailyActivity[number] | undefined; yesterdayRow: typeof data.dailyActivity[number] | undefined } | null }) {
-  const priceNote = data.meta?.pricingSource === "openai-api"
-    ? "API-equivalent estimate from published OpenAI token-type rates; Codex plan usage is not an API invoice."
-    : data.meta?.pricingSource === "mixed"
-      ? "Claude uses ccusage-derived estimates; Codex uses published OpenAI API-equivalent rates. This is not a combined invoice."
-      : "Tokens are priced with blended per-model rates derived from ccusage (LiteLLM). Treat as a rough reference (±10% or worse on router models), not a bill.";
-  return (
-    <>
-
-      <SectionHeader
-              index="01"
-              title="Overview"
-              sub="daily activity, tokens, models, tasks, projects"
-      />
-
-      {/* Secondary metric strip */}
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
-              <StatTile
-                label="Total Time"
-                value={formatSeconds(data.summary.totalTime)}
-                sub="active task time"
-                accent="signal"
-              />
-              <StatTile
-                label="Total Tasks"
-                value={String(data.summary.totalTasks)}
-                sub={`avg ${formatSeconds(data.summary.averageTask)}`}
-                accent="mint"
-              />
-              <StatTile
-                label="Projects"
-                value={String(data.projects.length)}
-                sub={`${(data.sessions ?? []).length} sessions logged`}
-                accent="sun"
-              />
-              <StatTile
-                label="Today"
-                value={
-                  today?.todayRow ? formatTokens(today.todayRow.tokens, 2) : "0"
-                }
-                sub={
-                  today?.todayRow
-                    ? today.yesterdayRow && today.yesterdayRow.tokens > 0
-                      ? (() => {
-                          const delta =
-                            ((today.todayRow!.tokens - today.yesterdayRow!.tokens) /
-                              today.yesterdayRow!.tokens) *
-                            100;
-                          return `${delta >= 0 ? "+" : ""}${delta.toFixed(0)}% vs yesterday`;
-                        })()
-                      : "no activity yesterday"
-                    : "no activity yet"
-                }
-              />
-              <StatTile
-                label="Spend"
-                value={
-                  data.meta?.pricingSource === "none"
-                    ? "—"
-                    : formatUSD(data.tokens.cost)
-                }
-                sub={
-                  data.meta?.pricingSource === "none"
-                    ? "no pricing data yet"
-                    : data.meta?.pricingAsOf
-                      ? `cumulative · est. prices ${data.meta.pricingAsOf.slice(0, 10)}`
-                      : "cumulative · estimated"
-                }
-                title={
-                  (data.meta?.pricingCoverage != null &&
-                    data.meta.pricingCoverage < 1
-                    ? `${Math.round(data.meta.pricingCoverage * 100)}% of tokens ` +
-                      "have a model-level price; unpriced models contribute $0. "
-                    : "") +
-                  priceNote
-                }
-              />
-              <StatTile
-                label="Cache share"
-                value={
-                  data.advanced.modelEfficiency
-                    ? formatPct((data.advanced.modelEfficiency.cacheShare ?? 0) * 100, 1)
-                    : "—"
-                }
-                sub="of prompt tokens"
-                accent="mint"
-              />
-      </div>
-
-      {/* Heatmap fills its card and spreads its week columns; tasks keep a compact column */}
-      <div className="flex flex-col md:flex-row gap-6 items-stretch">
-              <div className="min-w-0 flex-1">
-                <ActivityHeatmap days={data.dailyActivity} />
-              </div>
-              <div className="min-w-0 md:w-80 xl:w-96 shrink-0">
-                <TasksPanel tasks={data.tasks} />
-              </div>
-      </div>
-
-      {/* Token throughput — standalone */}
-      <TokenTrend days={data.dailyActivity} />
-
-      {/* Models — standalone */}
-      <ModelDistribution models={data.models} />
-
-      {/* Project statusboard — standalone */}
-      <ProjectTable projects={data.projects} />
-
-      {/* Per-session breakdown — standalone */}
-      <SessionTable sessions={data.sessions ?? []} />
-
-      {/* Phase 4: Advanced Analytics */}
-      <SectionHeader
-              index="02"
-              title="Advanced analytics"
-              sub="tool usage, prompt categories, model efficiency, workflow timeline"
-      />
-
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-              <PromptCategories
-                categories={data.advanced.promptCategories.categories}
-                total={data.advanced.promptCategories.total}
-                classifierVersion={data.advanced.promptCategories.classifierVersion}
-              />
-              <div className="lg:col-span-2">
-                <ToolUsage toolUsage={data.advanced.toolUsage} />
-              </div>
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-              {data.advanced.modelEfficiency && (
-                <ModelEfficiency efficiency={data.advanced.modelEfficiency} />
-              )}
-              <div className="lg:col-span-2">
-                <WorkflowTimeline
-                  sessions={data.advanced.workflowTimeline.sessions}
-                />
-              </div>
-      </div>
-
-      <Footer
-              generatedAt={data.generatedAt}
-              topModel={data.summary.mostUsedModel?.modelName ?? "—"}
-              totalTokens={data.summary.totalTokens}
-      />
-    </>
-  );
-}
-
-const legacyAgents: AgentDescriptor[] = [
-  { id: "claude-code", label: "Claude Code", state: "connected", source: "Claude session JSONL" },
-];
-
-function NoConnectedAgent() {
-  return (
-    <div className="panel p-8 sm:p-10">
-      <p className="eyebrow text-signal">No telemetry selected</p>
-      <p className="mt-3 font-mono text-sm text-muted">
-        Choose Claude Code or Codex above. Placeholder agents stay visible so the rail can grow without changing its layout.
-      </p>
-    </div>
-  );
-}
-
-function SectionHeader({
-  index,
-  title,
-  sub,
-}: {
-  index: string;
-  title: string;
-  sub: string;
-}) {
-  return (
-    <div className="flex items-end justify-between border-b border-ink-700 pb-3">
-      <div className="flex items-baseline gap-4">
-        <span className="font-mono text-[11px] text-signal">§ {index}</span>
-        <h2 className="font-mono text-base text-fg uppercase tracking-widest2">
-          {title}
-        </h2>
-      </div>
-      <span className="font-mono text-xs text-muted hidden sm:inline">{sub}</span>
-    </div>
-  );
-}
-
-function TopBar({
-  lastUpdated,
-  onReload,
-  loading,
-  error,
-  staleSince,
-}: {
-  lastUpdated: Date | null;
-  onReload: () => void;
-  loading: boolean;
-  error: string | null;
-  staleSince: Date | null;
-}) {
-  return (
-    <nav className="sticky top-0 z-10 border-b border-ink-700 bg-ink-950/80 backdrop-blur">
-      <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 h-12 flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <LogoMark />
-          <span className="font-mono text-sm tracking-widest2 uppercase">
-            cc-statusboard
-          </span>
-          <span className="eyebrow hidden sm:inline">v0.6.0</span>
-        </div>
-        <div className="flex items-center gap-4">
-          <span className="font-mono text-[11px] text-muted">
-            {error ? (
-              <span className="text-signal">error: {error}</span>
-            ) : staleSince ? (
-              <span className="text-signal">
-                stale since {formatTimeEn(staleSince)} — showing last known-good data
-              </span>
-            ) : loading ? (
-              "loading…"
-            ) : (
-              <>updated {relativeTime(lastUpdated)}</>
-            )}
-          </span>
-          <button
-            type="button"
-            onClick={onReload}
-            className="font-mono text-xs px-2.5 py-1 rounded border border-ink-700 hover:border-signal/60 hover:text-signal transition-colors"
-          >
-            Reload
-          </button>
-        </div>
-      </div>
-    </nav>
-  );
-}
-
-function LogoMark() {
-  return (
-    <span
-      aria-hidden
-      className="inline-block w-4 h-4 rounded-sm bg-signal"
-      style={{
-        clipPath:
-          "polygon(0 0, 100% 0, 100% 60%, 60% 60%, 60% 100%, 0 100%)",
-      }}
-    />
-  );
-}
-
-function ErrorBanner({ message }: { message: string }) {
-  return (
-    <div className="panel p-5 border-signal/40">
-      <h2 className="eyebrow text-signal mb-2">Data feed offline</h2>
-      <p className="font-mono text-sm text-fg">
-        Couldn't read statusboard.json — {message}.
-      </p>
-      <p className="font-mono text-xs text-muted mt-2">
-        Run{" "}
-        <code className="px-1 py-0.5 rounded bg-ink-800 border border-ink-700">
-          python collector/generate_statusboard.py
-        </code>{" "}
-        from the project root, then refresh.
-      </p>
-    </div>
-  );
-}
-
-function LoadingState() {
-  return (
-    <div className="panel p-10 flex flex-col gap-3 items-start">
-      <span className="live-dot" />
-      <span className="eyebrow">Awaiting telemetry</span>
-      <p className="font-mono text-sm text-muted">
-        Fetching statusboard.json from the dev server…
-      </p>
-    </div>
-  );
-}
-
-function Footer({
-  generatedAt,
-  topModel,
-  totalTokens,
-}: {
-  generatedAt: string;
-  topModel: string;
-  totalTokens: number;
-}) {
-  return (
-    <footer className="border-t border-ink-700 pt-6 pb-2 grid grid-cols-2 sm:grid-cols-4 gap-4 font-mono text-[11px] text-muted">
-      <FootCell label="Generated" value={formatDateTimeEn(new Date(generatedAt))} />
-      <FootCell label="Top model" value={topModel} />
-      <FootCell label="Total tokens" value={formatTokens(totalTokens, 2)} />
-      <FootCell label="Build" value="cc-statusboard v0.6.0" />
-    </footer>
-  );
-}
-
-function FootCell({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="flex flex-col gap-0.5">
-      <span className="eyebrow">{label}</span>
-      <span className="text-fg">{value}</span>
-    </div>
+    <ErrorBoundary>
+      <StatusboardShell />
+    </ErrorBoundary>
   );
 }

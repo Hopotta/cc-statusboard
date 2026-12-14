@@ -1,0 +1,50 @@
+name: Desktop Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build frontend dist
+        working-directory: frontend
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npx vite build --outDir dist
+      - name: Clippy and Rust tests
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+      - name: Build Tauri desktop release
+        run: cargo build --release -p statusboard
+      - name: Package portable Windows zip
+        shell: pwsh
+        run: |
+          $ver = (Get-Content version.json | ConvertFrom-Json).appVersion
+          $stage = "dist-beta/Statusboard-v$ver-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/statusboard.exe $stage/
+          if (Test-Path target/release/WebView2Loader.dll) {
+            Copy-Item target/release/WebView2Loader.dll $stage/
+          }
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist-beta/Statusboard-v$ver-windows-x64.zip" -Force
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: statusboard-windows-x64
+          path: dist-beta/*.zip

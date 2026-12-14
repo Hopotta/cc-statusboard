@@ -12,7 +12,11 @@ import {
 } from "recharts";
 import type { DailyActivity } from "../types";
 import { formatTokens } from "../utils/format";
-import { utcISODate, EN_MONTHS_LONG } from "../utils/date";
+import {
+  utcISODate,
+  subtractUtcCalendarMonths,
+  EN_MONTHS_LONG,
+} from "../utils/date";
 
 type RangeKey = "all" | "1m" | "3m" | "6m" | "1y" | "custom";
 
@@ -65,11 +69,10 @@ export function TokenTrend({ days }: { days: DailyActivity[] }) {
       return days.filter((d) => d.date >= from && d.date <= to);
     }
     const months = RANGE_MONTHS[range]!;
-    const cutoff = new Date();
-    cutoff.setUTCDate(1);
-    cutoff.setUTCMonth(cutoff.getUTCMonth() - months + 1);
-    const iso = utcISODate(cutoff);
-    return days.filter((d) => d.date >= iso);
+    const today = new Date();
+    const startDate = utcISODate(subtractUtcCalendarMonths(today, months));
+    const endDate = utcISODate(today);
+    return days.filter((d) => d.date >= startDate && d.date <= endDate);
   }, [days, range, from, to]);
 
   const data = useMemo(

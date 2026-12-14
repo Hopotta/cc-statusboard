@@ -130,6 +130,7 @@ class ModelStat(TypedDict):
     cacheReadTokens: int
     cost: float
     sharePct: float
+    hasUnpricedUsage: NotRequired[bool]
 
 
 class BusiestDay(TypedDict):

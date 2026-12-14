@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/domain",
+    "crates/pricing",
+    "crates/providers",
+    "crates/storage",
+    "crates/scanner",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.8.0-beta.1"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Hopotta/cc-statusboard"
+
+[workspace.dependencies]
+blake3 = "1.5"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5.0"
+notify = { version = "6.1", default-features = false, features = ["macos_kqueue"] }
+proptest = "1.5"
+rayon = "1.10"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "blocking"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+ruzstd = "0.7"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.14"
+thiserror = "2.0"
+tokio = { version = "1.42", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+walkdir = "2.5"
+
+statusboard-domain = { path = "crates/domain" }
+statusboard-pricing = { path = "crates/pricing" }
+statusboard-providers = { path = "crates/providers" }
+statusboard-storage = { path = "crates/storage" }
+statusboard-scanner = { path = "crates/scanner" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+opt-level = "s"

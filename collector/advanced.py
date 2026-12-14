@@ -207,8 +207,11 @@ def build_prompt_categories(scans: List[FileScan]) -> Dict[str, Any]:
     for s in scans:
         if s.is_subagent:
             continue
-        for text in s.user_texts:
-            counts[_classify_prompt(text)] += 1
+        if s.prompt_category_counts:
+            counts.update(s.prompt_category_counts)
+        else:
+            for text in s.user_texts:
+                counts[_classify_prompt(text)] += 1
 
     total = sum(counts.values())
     return {

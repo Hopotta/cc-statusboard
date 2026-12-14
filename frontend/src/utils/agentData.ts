@@ -183,6 +183,7 @@ function mergeModels(models: ModelStat[], totalTokens: number): ModelStat[] {
     current.cacheCreationTokens = (current.cacheCreationTokens ?? 0) + (model.cacheCreationTokens ?? 0);
     current.cacheReadTokens = (current.cacheReadTokens ?? 0) + (model.cacheReadTokens ?? 0);
     current.cost += model.cost;
+    if (model.hasUnpricedUsage) current.hasUnpricedUsage = true;
     result.set(model.modelName, current);
   }
   return [...result.values()]

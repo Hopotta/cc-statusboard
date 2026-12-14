@@ -1,0 +1,107 @@
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
+
+interface GlassPopoverProps {
+  open: boolean;
+  anchorRef: RefObject<HTMLElement | null>;
+  onClose: () => void;
+  align?: "left" | "right";
+  widthClass?: string;
+  children: ReactNode;
+}
+
+/**
+ * Renders a floating Apple frosted-glass popover directly into `document.body`
+ * via React Portal so it NEVER sits inside a parent `backdrop-filter` backdrop root.
+ * Also handles click-outside and Escape dismissal cleanly.
+ */
+export function GlassPopover({
+  open,
+  anchorRef,
+  onClose,
+  align = "right",
+  widthClass = "w-64",
+  children,
+}: GlassPopoverProps) {
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setCoords(null);
+      return;
+    }
+
+    const updatePosition = () => {
+      const anchor = anchorRef.current;
+      if (!anchor) return;
+      const rect = anchor.getBoundingClientRect();
+      const panelWidth = panelRef.current?.offsetWidth ?? 264;
+      const panelHeight = panelRef.current?.offsetHeight ?? 260;
+
+      let left = align === "right" ? rect.right - panelWidth : rect.left;
+      left = Math.max(12, Math.min(left, window.innerWidth - panelWidth - 12));
+
+      let top = rect.bottom + 8;
+      if (top + panelHeight > window.innerHeight - 12 && rect.top - panelHeight - 8 > 12) {
+        top = rect.top - panelHeight - 8;
+      }
+
+      setCoords({ top, left });
+    };
+
+    updatePosition();
+    const raf = window.requestAnimationFrame(updatePosition);
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
+  }, [open, anchorRef, align]);
+
+  useEffect(() => {
+    if (!open) return;
+
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (panelRef.current?.contains(target)) return;
+      if (anchorRef.current?.contains(target)) return;
+      onClose();
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        onClose();
+      }
+    };
+
+    document.addEventListener("pointerdown", handlePointerDown, true);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown, true);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open, anchorRef, onClose]);
+
+  if (!open || typeof document === "undefined") return null;
+
+  return createPortal(
+    <div
+      ref={panelRef}
+      role="dialog"
+      className={`glass-floating fixed z-[70] rounded-2xl p-3 text-[13px] ${widthClass}`}
+      style={{
+        top: coords ? `${coords.top}px` : "-9999px",
+        left: coords ? `${coords.left}px` : "-9999px",
+        visibility: coords ? "visible" : "hidden",
+      }}
+    >
+      {children}
+    </div>,
+    document.body,
+  );
+}

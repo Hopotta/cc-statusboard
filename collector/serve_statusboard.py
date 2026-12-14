@@ -26,6 +26,7 @@ import socketserver
 import sys
 import threading
 import time
+import tomllib
 import webbrowser
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -60,11 +61,25 @@ def _default_data_dir() -> Path:
 
 
 def _package_version() -> str:
+    # Editable installs keep pointing at this checkout, but their installed
+    # dist-info can retain the version from the last `pip install`. Prefer the
+    # source metadata so normal code updates don't need a reinstall just to
+    # refresh the displayed CLI version.
+    try:
+        project = tomllib.loads(
+            (PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        )
+        local_version = project.get("project", {}).get("version")
+        if isinstance(local_version, str) and local_version:
+            return local_version
+    except (OSError, tomllib.TOMLDecodeError):
+        pass
+
     try:
         return version("cc-statusboard")
     except PackageNotFoundError:
         # Source checkouts remain runnable before the package is installed.
-        return "0.6.0"
+        return "0.7.1"
 
 
 class _SilentHandler(http.server.SimpleHTTPRequestHandler):
@@ -300,8 +315,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     httpd.stale_since = time.time()
                 raise
 
-    from collector import reconcile
+    from collector import codex_pricing, reconcile
     reconcile.spawn_reconciler(cache_path, on_refresh=rebuild)
+    codex_pricing.spawn_catalog_refresher(
+        cache_path.with_name(".openai_pricing_cache.json"), out,
+        on_refresh=rebuild,
+    )
 
     # 5. Optionally watch for JSONL changes using the same safe rebuild.
     if args.watch:
