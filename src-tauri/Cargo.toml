@@ -9,6 +9,10 @@ description = "Local-first Coding Agent telemetry desktop dashboard"
 name = "statusboard_app_lib"
 crate-type = ["rlib"]
 
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

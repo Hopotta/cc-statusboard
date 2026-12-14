@@ -31,7 +31,7 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
       - name: Build Tauri desktop release
-        run: cargo build --release -p statusboard
+        run: cargo build --release -p statusboard --features custom-protocol
       - name: Package portable Windows zip
         shell: pwsh
         run: |
