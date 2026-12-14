@@ -99,6 +99,7 @@ const ZH = {
   sourceUserOverride: "自定义单价",
   sourceExplicitZero: "本地 / 免费模型",
   sourceCatalog: "内置价格表",
+  sourceRemoteCatalog: "同步价格表",
   pricingSavedToast: "单价已更新并完成重算",
 
   // Sessions & Inspector
@@ -300,6 +301,7 @@ const EN: typeof ZH = {
   sourceUserOverride: "Custom override",
   sourceExplicitZero: "Free / local model",
   sourceCatalog: "Built-in catalog",
+  sourceRemoteCatalog: "Synced catalog",
   pricingSavedToast: "Model pricing updated",
 
   sessionDetailTitle: "Session Details",

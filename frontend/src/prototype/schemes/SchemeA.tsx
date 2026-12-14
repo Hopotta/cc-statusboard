@@ -49,6 +49,8 @@ export function SchemeA({
   onRangeChange,
   onCustomRangeApply,
   catalog,
+  pricingSyncMeta,
+  dateBounds,
   t,
   locale,
   approxUsd,
@@ -65,6 +67,8 @@ export function SchemeA({
   onRangeChange: (r: TimeRange) => void;
   onCustomRangeApply: (next: CustomDateRange) => void;
   catalog: Record<string, ModelRateCard>;
+  pricingSyncMeta?: { catalogVersion: string; source: "bundled" | "remote" | "offline_fallback" };
+  dateBounds?: { min: string; max: string };
   t: I18nDict;
   locale: Locale;
   approxUsd: boolean;
@@ -254,6 +258,7 @@ export function SchemeA({
               customRange={customRange}
               onRangeChange={onRangeChange}
               onCustomRangeApply={onCustomRangeApply}
+              dateBounds={dateBounds}
               t={t}
               locale={locale}
               variant="segmented"
@@ -723,6 +728,8 @@ export function SchemeA({
           <SessionInspectorBody
             session={inspectSession}
             rateCard={catalog[inspectSession.displayModelId] ?? catalog[inspectSession.modelId]}
+            catalogVersion={pricingSyncMeta?.catalogVersion}
+            catalogSource={pricingSyncMeta?.source}
             t={t}
             approxUsd={approxUsd}
             onOpenPricing={(mid) => {

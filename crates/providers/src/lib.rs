@@ -6,6 +6,7 @@ pub mod codex;
 pub mod cursor;
 pub mod deepseek_harness;
 pub mod gemini_cli;
+pub mod legacy_archive;
 pub mod opencode;
 pub mod sqlite_snapshot;
 pub mod util;

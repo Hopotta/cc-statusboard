@@ -29,6 +29,7 @@ import {
   TokenTrendChart,
 } from "../components/VisualPrimitives";
 import { RangePicker } from "../components/RangePicker";
+import { GlassSelect } from "../components/GlassSelect";
 
 type SortKey = "recent" | "tokens" | "cost" | "tasks";
 
@@ -46,6 +47,8 @@ export function SchemeC({
   onRangeChange,
   onCustomRangeApply,
   catalog,
+  pricingSyncMeta,
+  dateBounds,
   t,
   locale,
   approxUsd,
@@ -65,6 +68,8 @@ export function SchemeC({
   onRangeChange: (r: TimeRange) => void;
   onCustomRangeApply: (next: CustomDateRange) => void;
   catalog: Record<string, ModelRateCard>;
+  pricingSyncMeta?: { catalogVersion: string; source: "bundled" | "remote" | "offline_fallback" };
+  dateBounds?: { min: string; max: string };
   t: I18nDict;
   locale: Locale;
   approxUsd: boolean;
@@ -358,27 +363,27 @@ export function SchemeC({
                 />
               </div>
 
-              <select
+              <GlassSelect
                 value={sortBy}
-                onChange={(e) => setSortBy(e.target.value as SortKey)}
-                aria-label={t.sortRecent}
-                className="rounded-md px-2 py-1 text-[12px] outline-none"
-                style={{
-                  backgroundColor: "var(--bg-subtle)",
-                  color: "var(--text-primary)",
-                }}
-              >
-                <option value="recent">{t.sortRecent}</option>
-                <option value="tokens">{t.sortTokens}</option>
-                <option value="cost">{t.sortCost}</option>
-                <option value="tasks">{t.sortTasks}</option>
-              </select>
+                onChange={(v) => setSortBy(v)}
+                ariaLabel={t.sortRecent}
+                compact
+                align="right"
+                widthClass="w-40"
+                options={[
+                  { value: "recent", label: t.sortRecent },
+                  { value: "tokens", label: t.sortTokens },
+                  { value: "cost", label: t.sortCost },
+                  { value: "tasks", label: t.sortTasks },
+                ]}
+              />
 
               <RangePicker
                 range={range}
                 customRange={customRange}
                 onRangeChange={onRangeChange}
                 onCustomRangeApply={onCustomRangeApply}
+                dateBounds={dateBounds}
                 t={t}
                 locale={locale}
                 variant="compact"
@@ -571,6 +576,8 @@ export function SchemeC({
               <SessionInspectorBody
                 session={activeSession}
                 rateCard={catalog[activeSession.displayModelId] ?? catalog[activeSession.modelId]}
+                catalogVersion={pricingSyncMeta?.catalogVersion}
+                catalogSource={pricingSyncMeta?.source}
                 t={t}
                 approxUsd={approxUsd}
                 onOpenPricing={onOpenPricing}

@@ -219,8 +219,7 @@ export function TokenTrendChart({
 }) {
   const [metric, setMetric] = useState<"tokens" | "cost">("tokens");
   const chartData = useMemo(() => {
-    const view = days.slice(-60);
-    return view.map((d) => ({
+    return days.map((d) => ({
       ...d,
       label: formatShortDate(d.date),
       freshIn: d.input + d.cacheWrite,
@@ -461,12 +460,16 @@ export function TokenMixBar({ tokens }: { tokens: TokenBuckets }) {
 export function SessionInspectorBody({
   session,
   rateCard,
+  catalogVersion,
+  catalogSource,
   t,
   approxUsd = true,
   onOpenPricing,
 }: {
   session: ComputedSessionRow;
   rateCard: ModelRateCard | undefined;
+  catalogVersion?: string;
+  catalogSource?: "bundled" | "remote" | "offline_fallback";
   t: I18nDict;
   approxUsd?: boolean;
   onOpenPricing: (modelId: string) => void;
@@ -620,7 +623,7 @@ export function SessionInspectorBody({
                   ? t.sourceUserOverride
                   : rateCard.status === "explicit_zero"
                     ? t.sourceExplicitZero
-                    : `${t.sourceCatalog} (${rateCard.effectiveFrom})`}
+                    : `${catalogSource === "remote" ? t.sourceRemoteCatalog : t.sourceCatalog} · v${catalogVersion ?? "2026.12.14"}`}
               </span>
               <button
                 type="button"

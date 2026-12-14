@@ -82,8 +82,10 @@ pub fn apply_rounded_window_shell(window: &WebviewWindow) -> WindowFrameMode {
         }
     }
 
-    // Windows 10 (Build < 22000): keep transparent frameless window with CSS composited corners
+    // Windows 10 (Build < 22000): enforce true alpha=0 WebView2 backing and zero OS shadow
+    // so rounded CSS corners have no rectangular tinted halo around the outer edge.
     let _ = window.set_shadow(false);
+    let _ = window.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
     WindowFrameMode::Win10Composited
 }
 

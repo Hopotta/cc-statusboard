@@ -9,6 +9,7 @@ interface RangePickerProps {
   customRange: CustomDateRange;
   onRangeChange: (r: TimeRange) => void;
   onCustomRangeApply: (next: CustomDateRange) => void;
+  dateBounds?: { min: string; max: string };
   t: I18nDict;
   locale?: Locale;
   variant?: "segmented" | "glass" | "compact";
@@ -198,6 +199,7 @@ export function RangePicker({
   customRange,
   onRangeChange,
   onCustomRangeApply,
+  dateBounds = DATA_DATE_BOUNDS,
   t,
   locale = "zh-CN",
   variant = "segmented",
@@ -270,25 +272,25 @@ export function RangePicker({
   };
 
   const applyQuickDays = (days: number) => {
-    const maxD = new Date(`${DATA_DATE_BOUNDS.max}T00:00:00Z`);
+    const maxD = new Date(`${dateBounds.max}T00:00:00Z`);
     const minD = new Date(maxD.getTime() - (days - 1) * 86400_000);
     const s = minD.toISOString().slice(0, 10);
-    const start = s < DATA_DATE_BOUNDS.min ? DATA_DATE_BOUNDS.min : s;
+    const start = s < dateBounds.min ? dateBounds.min : s;
     setDraftStart(start);
-    setDraftEnd(DATA_DATE_BOUNDS.max);
+    setDraftEnd(dateBounds.max);
     setPickingEnd(false);
     setHoverDay(null);
-    const [y, m] = DATA_DATE_BOUNDS.max.split("-").map(Number);
+    const [y, m] = dateBounds.max.split("-").map(Number);
     setRightYM({ year: y, month: m - 1 });
   };
 
   const applyThisMonth = () => {
-    const start = `${DATA_DATE_BOUNDS.max.slice(0, 7)}-01`;
+    const start = `${dateBounds.max.slice(0, 7)}-01`;
     setDraftStart(start);
-    setDraftEnd(DATA_DATE_BOUNDS.max);
+    setDraftEnd(dateBounds.max);
     setPickingEnd(false);
     setHoverDay(null);
-    const [y, m] = DATA_DATE_BOUNDS.max.split("-").map(Number);
+    const [y, m] = dateBounds.max.split("-").map(Number);
     setRightYM({ year: y, month: m - 1 });
   };
 
@@ -435,8 +437,8 @@ export function RangePicker({
               locale={locale}
               rangeStart={previewStart}
               rangeEnd={previewEnd}
-              minIso={DATA_DATE_BOUNDS.min}
-              maxIso={DATA_DATE_BOUNDS.max}
+              minIso={dateBounds.min}
+              maxIso={dateBounds.max}
               onSelectDay={handleSelectDay}
               onHoverDay={setHoverDay}
               showPrev
@@ -449,8 +451,8 @@ export function RangePicker({
               locale={locale}
               rangeStart={previewStart}
               rangeEnd={previewEnd}
-              minIso={DATA_DATE_BOUNDS.min}
-              maxIso={DATA_DATE_BOUNDS.max}
+              minIso={dateBounds.min}
+              maxIso={dateBounds.max}
               onSelectDay={handleSelectDay}
               onHoverDay={setHoverDay}
               showNext

@@ -1,0 +1,374 @@
+use crate::util::json_u64;
+use crate::ProviderScanOutput;
+use serde_json::Value;
+use statusboard_domain::{
+    project_label_from_cwd, AgentConnectionState, AgentId, SessionRecord, TokenBuckets,
+    TokenCompleteness,
+};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+
+fn default_legacy_artifact_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(local_dir) = dirs::data_local_dir() {
+        let app_dir = local_dir.join("cc-statusboard");
+        out.push(app_dir.join("statusboard.json"));
+        out.push(app_dir.join(".recovered_claude_history.json"));
+    }
+    out
+}
+
+/// Read-only legacy history importer: restores archived pre-pruning Claude Code / Codex
+/// sessions and daily activity from `%LOCALAPPDATA%\cc-statusboard\statusboard.json`
+/// (and `.recovered_claude_history.json`), strictly skipping any `sessionId` or UTC `date`
+/// already observed in live disk scans to guarantee zero double-counting.
+pub fn merge_legacy_archives(outputs: &mut [ProviderScanOutput]) {
+    let paths = default_legacy_artifact_paths();
+    merge_legacy_archives_from_paths(outputs, &paths);
+}
+
+pub fn merge_legacy_archives_from_paths(outputs: &mut [ProviderScanOutput], paths: &[PathBuf]) {
+    for path in paths {
+        if !path.exists() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+
+        // Case A: `.recovered_claude_history.json` envelope `{ artifact: { ... } }`
+        if let Some(artifact) = doc.get("artifact").filter(|v| v.is_object()) {
+            if let Some(claude_out) = outputs
+                .iter_mut()
+                .find(|o| o.profile.id == AgentId::ClaudeCode)
+            {
+                merge_single_agent_artifact(claude_out, artifact);
+            }
+            continue;
+        }
+
+        // Case B: legacy `statusboard.json` with `agentData.{claude-code, codex}`
+        if let Some(agent_data) = doc.get("agentData").and_then(Value::as_object) {
+            for (key, artifact) in agent_data {
+                let target_id = match key.as_str() {
+                    "claude-code" => AgentId::ClaudeCode,
+                    "codex" => AgentId::Codex,
+                    _ => continue,
+                };
+                if let Some(out) = outputs.iter_mut().find(|o| o.profile.id == target_id) {
+                    merge_single_agent_artifact(out, artifact);
+                }
+            }
+        }
+    }
+}
+
+fn merge_single_agent_artifact(out: &mut ProviderScanOutput, artifact: &Value) {
+    let live_session_ids: HashSet<String> = out.sessions.iter().map(|s| s.id.clone()).collect();
+    let live_days: HashSet<String> = out
+        .daily_tokens
+        .keys()
+        .chain(out.daily_tasks.keys())
+        .cloned()
+        .collect();
+
+    // Extract archived model weights for accurate daily model attribution & pricing
+    let mut model_weights: Vec<(String, u64)> = Vec::new();
+    if let Some(models) = artifact.get("models").and_then(Value::as_array) {
+        for m in models {
+            let name = m
+                .get("modelName")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && *s != "<synthetic>")
+                .unwrap_or("unknown");
+            let total = json_u64(m.get("totalTokens"));
+            if total > 0 {
+                model_weights.push((name.to_string(), total));
+            }
+        }
+    }
+    model_weights.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let total_model_weight: u64 = model_weights.iter().map(|(_, w)| *w).sum();
+    let default_model = model_weights
+        .first()
+        .map(|(m, _)| m.clone())
+        .unwrap_or_else(|| match out.profile.id {
+            AgentId::ClaudeCode => "claude-sonnet-4-5".to_string(),
+            AgentId::Codex => "gpt-5-codex".to_string(),
+            _ => "unknown".to_string(),
+        });
+
+    // Overall bucket ratios from archived `tokens` for sessions lacking per-session bucket detail
+    let tok_obj = artifact.get("tokens");
+    let arch_in = json_u64(tok_obj.and_then(|t| t.get("input")));
+    let arch_out = json_u64(tok_obj.and_then(|t| t.get("output")));
+    let arch_cw = json_u64(tok_obj.and_then(|t| t.get("cacheCreation")));
+    let arch_cr = json_u64(tok_obj.and_then(|t| t.get("cacheRead")));
+    let arch_sum = arch_in + arch_out + arch_cw + arch_cr;
+
+    let mut added_days = 0usize;
+    let mut earliest_added_day: Option<String> = None;
+
+    // 1. Merge non-overlapping UTC days from `dailyActivity`
+    if let Some(daily) = artifact.get("dailyActivity").and_then(Value::as_array) {
+        for row in daily {
+            let Some(date) = row.get("date").and_then(Value::as_str) else {
+                continue;
+            };
+            if date.len() < 10 || live_days.contains(date) {
+                continue;
+            }
+            let day_buckets = TokenBuckets {
+                input: json_u64(row.get("inputTokens")),
+                output: json_u64(row.get("outputTokens")),
+                cache_write: json_u64(row.get("cacheCreationTokens")),
+                cache_read: json_u64(row.get("cacheReadTokens")),
+                reasoning: 0,
+            };
+            let tasks = json_u64(row.get("tasks"));
+            let active = json_u64(row.get("activeSeconds"));
+            if day_buckets.is_zero() && tasks == 0 && active == 0 {
+                continue;
+            }
+
+            added_days += 1;
+            let date_str = date[..10].to_string();
+            earliest_added_day = Some(match earliest_added_day {
+                Some(prev) if prev <= date_str => prev,
+                _ => date_str.clone(),
+            });
+
+            if !day_buckets.is_zero() {
+                let day_entry = out.daily_tokens.entry(date_str.clone()).or_default();
+                distribute_buckets_across_models(
+                    day_entry,
+                    &day_buckets,
+                    &model_weights,
+                    total_model_weight,
+                    &default_model,
+                );
+            }
+            if tasks > 0 {
+                *out.daily_tasks.entry(date_str.clone()).or_insert(0) += tasks;
+            }
+            if active > 0 {
+                *out.daily_active_secs.entry(date_str).or_insert(0) += active;
+            }
+        }
+    }
+
+    // 2. Merge non-overlapping sessions from `sessions`
+    let mut added_sessions = 0usize;
+    if let Some(sessions) = artifact.get("sessions").and_then(Value::as_array) {
+        for row in sessions {
+            let Some(id) = row.get("sessionId").and_then(Value::as_str) else {
+                continue;
+            };
+            if id.is_empty() || live_session_ids.contains(id) {
+                continue;
+            }
+            let total_tokens = json_u64(row.get("tokens"));
+            let tasks = json_u64(row.get("tasks"));
+            let active_seconds = json_u64(row.get("activeSeconds"));
+            if total_tokens == 0 && tasks == 0 {
+                continue;
+            }
+
+            let project_path = row
+                .get("projectPath")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let project = row
+                .get("project")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| project_label_from_cwd(project_path.as_deref()));
+            let started_at = row
+                .get("firstTs")
+                .and_then(Value::as_str)
+                .unwrap_or("2026-04-02T00:00:00Z")
+                .to_string();
+            let last_active_at = row
+                .get("lastTs")
+                .and_then(Value::as_str)
+                .unwrap_or(&started_at)
+                .to_string();
+
+            // Prefer exact per-session `modelUsage` if present; else split proportionally by archive totals
+            let (model_id, buckets) = extract_session_buckets(
+                row.get("modelUsage"),
+                total_tokens,
+                (arch_in, arch_out, arch_cw, arch_cr, arch_sum),
+                &default_model,
+            );
+
+            let files = json_u64(row.get("files"));
+            out.sessions.push(SessionRecord {
+                id: id.to_string(),
+                agent_id: out.profile.id,
+                project: project.clone(),
+                project_path: project_path.unwrap_or(project),
+                model_id,
+                started_at,
+                last_active_at,
+                tasks,
+                active_seconds,
+                subagent_files: files.saturating_sub(1),
+                tokens: buckets,
+                token_completeness: TokenCompleteness::Exact,
+                top_tools: Vec::new(),
+                prompt_category: "other".to_string(),
+                timeline: Vec::new(),
+            });
+            added_sessions += 1;
+        }
+    }
+
+    if added_sessions > 0 || added_days > 0 {
+        // Merge archived hourly task rhythm if live data only covers recent days
+        if let Some(hourly) = artifact
+            .get("tasks")
+            .and_then(|t| t.get("hourlyTasks"))
+            .and_then(Value::as_array)
+        {
+            for (h, val) in hourly.iter().enumerate().take(24) {
+                out.hourly_tasks[h] = out.hourly_tasks[h].saturating_add(json_u64(Some(val)));
+            }
+        }
+        if let Some(cats) = artifact
+            .get("advanced")
+            .and_then(|a| a.get("promptCategories"))
+            .and_then(|p| p.get("categories"))
+            .and_then(Value::as_array)
+        {
+            for c in cats {
+                if let Some(slug) = c.get("slug").and_then(Value::as_str) {
+                    let cnt = json_u64(c.get("count"));
+                    if cnt > 0 {
+                        *out.prompt_categories.entry(slug.to_string()).or_insert(0) += cnt;
+                    }
+                }
+            }
+        }
+
+        out.sessions
+            .sort_by(|a, b| b.last_active_at.cmp(&a.last_active_at));
+        out.profile.parsed_records += (added_sessions + added_days) as u64;
+        if out.profile.state == AgentConnectionState::NotDetected {
+            out.profile.state = AgentConnectionState::Connected;
+        }
+        if let Some(since) = earliest_added_day {
+            out.profile.note = Some(format!(
+                "Includes local archived history since {since} (+{added_sessions} sessions)"
+            ));
+        }
+    }
+}
+
+fn distribute_buckets_across_models(
+    target: &mut BTreeMap<String, TokenBuckets>,
+    total: &TokenBuckets,
+    weights: &[(String, u64)],
+    weight_sum: u64,
+    fallback_model: &str,
+) {
+    if weights.is_empty() || weight_sum == 0 {
+        target
+            .entry(fallback_model.to_string())
+            .or_default()
+            .add_assign(total);
+        return;
+    }
+
+    let mut rem = *total;
+    for (idx, (model, w)) in weights.iter().enumerate() {
+        let slice = if idx + 1 == weights.len() {
+            rem
+        } else {
+            let share = TokenBuckets {
+                input: ((total.input as u128 * *w as u128) / weight_sum as u128) as u64,
+                output: ((total.output as u128 * *w as u128) / weight_sum as u128) as u64,
+                cache_write: ((total.cache_write as u128 * *w as u128) / weight_sum as u128) as u64,
+                cache_read: ((total.cache_read as u128 * *w as u128) / weight_sum as u128) as u64,
+                reasoning: 0,
+            };
+            rem.input = rem.input.saturating_sub(share.input);
+            rem.output = rem.output.saturating_sub(share.output);
+            rem.cache_write = rem.cache_write.saturating_sub(share.cache_write);
+            rem.cache_read = rem.cache_read.saturating_sub(share.cache_read);
+            share
+        };
+        if !slice.is_zero() {
+            target
+                .entry(model.clone())
+                .or_default()
+                .add_assign(&slice);
+        }
+    }
+}
+
+fn extract_session_buckets(
+    model_usage: Option<&Value>,
+    total_tokens: u64,
+    arch_ratios: (u64, u64, u64, u64, u64),
+    default_model: &str,
+) -> (String, TokenBuckets) {
+    if let Some(obj) = model_usage.and_then(Value::as_object) {
+        let mut sum = TokenBuckets::default();
+        let mut best_model = default_model.to_string();
+        let mut best_tok = 0u64;
+        for (m, u) in obj {
+            let b = TokenBuckets {
+                input: json_u64(u.get("inputTokens")),
+                output: json_u64(u.get("outputTokens")),
+                cache_write: json_u64(u.get("cacheCreationTokens")),
+                cache_read: json_u64(u.get("cacheReadTokens")),
+                reasoning: 0,
+            };
+            let t = b.total();
+            if t > best_tok {
+                best_tok = t;
+                best_model = m.clone();
+            }
+            sum.add_assign(&b);
+        }
+        if !sum.is_zero() {
+            return (best_model, sum);
+        }
+    }
+
+    let (arch_in, arch_out, arch_cw, arch_cr, arch_sum) = arch_ratios;
+    if arch_sum == 0 {
+        return (
+            default_model.to_string(),
+            TokenBuckets {
+                input: total_tokens,
+                ..Default::default()
+            },
+        );
+    }
+    let input = ((total_tokens as u128 * arch_in as u128) / arch_sum as u128) as u64;
+    let output = ((total_tokens as u128 * arch_out as u128) / arch_sum as u128) as u64;
+    let cache_write = ((total_tokens as u128 * arch_cw as u128) / arch_sum as u128) as u64;
+    let cache_read = total_tokens
+        .saturating_sub(input)
+        .saturating_sub(output)
+        .saturating_sub(cache_write);
+    let _ = arch_cr;
+    (
+        default_model.to_string(),
+        TokenBuckets {
+            input,
+            output,
+            cache_write,
+            cache_read,
+            reasoning: 0,
+        },
+    )
+}

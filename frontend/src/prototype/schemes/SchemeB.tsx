@@ -42,6 +42,8 @@ export function SchemeB({
   onRangeChange,
   onCustomRangeApply,
   catalog,
+  pricingSyncMeta,
+  dateBounds,
   t,
   locale,
   approxUsd,
@@ -58,6 +60,8 @@ export function SchemeB({
   onRangeChange: (r: TimeRange) => void;
   onCustomRangeApply: (next: CustomDateRange) => void;
   catalog: Record<string, ModelRateCard>;
+  pricingSyncMeta?: { catalogVersion: string; source: "bundled" | "remote" | "offline_fallback" };
+  dateBounds?: { min: string; max: string };
   t: I18nDict;
   locale: Locale;
   approxUsd: boolean;
@@ -135,6 +139,7 @@ export function SchemeB({
             customRange={customRange}
             onRangeChange={onRangeChange}
             onCustomRangeApply={onCustomRangeApply}
+            dateBounds={dateBounds}
             t={t}
             locale={locale}
             variant="glass"
@@ -151,50 +156,83 @@ export function SchemeB({
         </nav>
       </div>
 
-      {/* Decoupled Portal Frosted-Glass Agent Filter Menu (zero ancestor backdrop-filter; click-outside dismiss) */}
+      {/* Decoupled Portal Frosted-Glass Agent Filter Menu */}
       <GlassPopover
         open={agentMenuOpen}
         anchorRef={agentTriggerRef}
         onClose={() => setAgentMenuOpen(false)}
         align="right"
-        widthClass="w-64"
+        widthClass="w-72"
+        className="p-2"
       >
-        <div className="mb-2 flex items-center justify-between px-1">
-          <span className="font-medium" style={{ color: "var(--glass-fg)" }}>
-            {t.filterAgents}
-          </span>
+        <div
+          className="mb-1.5 flex items-center justify-between px-2 pb-2"
+          style={{ borderBottom: "1px solid var(--glass-border)" }}
+        >
+          <div className="flex items-center gap-2">
+            <span className="text-[12.5px] font-semibold" style={{ color: "var(--glass-fg)" }}>
+              {t.filterAgents}
+            </span>
+            <span
+              className="tnum rounded-full px-1.5 py-0.5 text-[10.5px] font-medium"
+              style={{
+                backgroundColor: "var(--accent-soft)",
+                color: "var(--accent-text)",
+              }}
+            >
+              {selectedAgents.size}/{activeAgentsList.length}
+            </span>
+          </div>
           <button
             type="button"
             onClick={onSelectAllAgents}
-            className="text-[12px]"
+            className="rounded-md px-2 py-0.5 text-[11.5px] font-medium glass-btn"
             style={{ color: "var(--accent-text)" }}
           >
             {t.selectAll}
           </button>
         </div>
-        <div className="space-y-1">
+        <div className="space-y-0.5">
           {agents.map((ag) => {
             const disabled = ag.state === "not_detected";
-            const checked = selectedAgents.has(ag.id);
+            const checked = selectedAgents.has(ag.id) && !disabled;
             return (
               <button
                 key={ag.id}
                 type="button"
                 disabled={disabled}
                 onClick={() => onToggleAgent(ag.id)}
-                className="glass-btn flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left disabled:opacity-45"
+                className="glass-btn flex w-full items-center justify-between gap-2.5 rounded-xl px-2.5 py-2 text-left disabled:opacity-40"
+                style={{
+                  backgroundColor: checked ? "var(--glass-hover)" : undefined,
+                }}
               >
-                <span className="inline-flex items-center gap-2">
+                <span className="flex min-w-0 items-center gap-2.5">
                   <span
-                    className="h-2 w-2 rounded-full"
+                    className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px]"
                     style={{
-                      backgroundColor: checked && !disabled ? ag.color : "transparent",
-                      border: `1.5px solid ${ag.color}`,
+                      backgroundColor: checked ? ag.color : "transparent",
+                      border: `1.5px solid ${checked ? ag.color : "var(--border-strong)"}`,
+                      transition: "background-color 0.14s ease, border-color 0.14s ease",
                     }}
-                  />
-                  <span>{ag.name}</span>
+                  >
+                    {checked && (
+                      <svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                        <path
+                          d="M2.5 6.3L4.9 8.7L9.6 3.5"
+                          stroke="#ffffff"
+                          strokeWidth="1.8"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    )}
+                  </span>
+                  <span className="truncate text-[12.5px] font-medium" style={{ color: "var(--glass-fg)" }}>
+                    {ag.name}
+                  </span>
                 </span>
-                <span className="tnum text-[11px]" style={{ color: "var(--text-muted)" }}>
+                <span className="tnum shrink-0 text-[11.5px]" style={{ color: "var(--text-muted)" }}>
                   {disabled ? t.notDetected : formatCompactTokens(dataset.agentTotals[ag.id].tokens)}
                 </span>
               </button>
@@ -654,6 +692,8 @@ export function SchemeB({
           <SessionInspectorBody
             session={drawerSession}
             rateCard={catalog[drawerSession.displayModelId] ?? catalog[drawerSession.modelId]}
+            catalogVersion={pricingSyncMeta?.catalogVersion}
+            catalogSource={pricingSyncMeta?.source}
             t={t}
             approxUsd={approxUsd}
             onOpenPricing={(mid) => {

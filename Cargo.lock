@@ -3619,7 +3619,7 @@ checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 
 [[package]]
 name = "statusboard"
-version = "0.8.0-beta.1"
+version = "0.8.0-beta.2"
 dependencies = [
  "chrono",
  "serde",
@@ -3642,7 +3642,7 @@ dependencies = [
 
 [[package]]
 name = "statusboard-domain"
-version = "0.8.0-beta.1"
+version = "0.8.0-beta.2"
 dependencies = [
  "chrono",
  "proptest",
@@ -3654,7 +3654,7 @@ dependencies = [
 
 [[package]]
 name = "statusboard-pricing"
-version = "0.8.0-beta.1"
+version = "0.8.0-beta.2"
 dependencies = [
  "chrono",
  "regex",
@@ -3668,7 +3668,7 @@ dependencies = [
 
 [[package]]
 name = "statusboard-providers"
-version = "0.8.0-beta.1"
+version = "0.8.0-beta.2"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
@@ -3685,7 +3685,7 @@ dependencies = [
 
 [[package]]
 name = "statusboard-scanner"
-version = "0.8.0-beta.1"
+version = "0.8.0-beta.2"
 dependencies = [
  "chrono",
  "notify",
@@ -3704,7 +3704,7 @@ dependencies = [
 
 [[package]]
 name = "statusboard-storage"
-version = "0.8.0-beta.1"
+version = "0.8.0-beta.2"
 dependencies = [
  "chrono",
  "dirs 5.0.1",

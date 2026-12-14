@@ -755,7 +755,7 @@ export function SettingsModal({
                         [t.appVersionLabel, `v${VERSION_INFO.appVersion}`],
                         [t.channelLabel, VERSION_INFO.releaseChannel],
                         [t.schemaVersionLabel, `v${VERSION_INFO.schemaVersion}`],
-                        [t.catalogVersionLabel, `v${VERSION_INFO.pricingCatalogVersion}`],
+                        [t.catalogVersionLabel, `v${pricingSyncMeta.catalogVersion}`],
                         [t.repoLabel, VERSION_INFO.repository],
                       ] as const
                     ).map(([label, val]) => (

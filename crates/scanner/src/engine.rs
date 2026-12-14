@@ -64,7 +64,7 @@ pub fn scan_all_providers(
             .collect()
     };
 
-    let outputs = match pool {
+    let mut outputs = match pool {
         Some(p) => p.install(run_scan),
         None => run_scan(),
     };
@@ -72,6 +72,9 @@ pub fn scan_all_providers(
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return None;
     }
+
+    // Merge non-overlapping historical archives (e.g., pre-pruning Claude/Codex snapshots)
+    statusboard_providers::legacy_archive::merge_legacy_archives(&mut outputs);
 
     Some(merge_provider_outputs(
         outputs,

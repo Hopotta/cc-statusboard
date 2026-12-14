@@ -7,6 +7,7 @@ interface GlassPopoverProps {
   onClose: () => void;
   align?: "left" | "right";
   widthClass?: string;
+  className?: string;
   children: ReactNode;
 }
 
@@ -21,6 +22,7 @@ export function GlassPopover({
   onClose,
   align = "right",
   widthClass = "w-64",
+  className = "p-3",
   children,
 }: GlassPopoverProps) {
   const panelRef = useRef<HTMLDivElement | null>(null);
@@ -93,7 +95,7 @@ export function GlassPopover({
     <div
       ref={panelRef}
       role="dialog"
-      className={`glass-floating fixed z-[70] rounded-2xl p-3 text-[13px] ${widthClass}`}
+      className={`glass-floating glass-popover-enter fixed z-[70] rounded-2xl text-[13px] ${widthClass} ${className}`}
       style={{
         top: coords ? `${coords.top}px` : "-9999px",
         left: coords ? `${coords.left}px` : "-9999px",

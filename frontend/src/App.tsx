@@ -471,10 +471,18 @@ function StatusboardShell() {
   }, [inTauri, showToast, t.trayNotice]);
 
   // Windows 11 native DWM already supplies hardware rounded corners + shadow;
-  // Windows 10 transparent composited mode draws the rounded container + subtle rim.
+  // Windows 10 transparent composited mode draws full-bleed rounded corners with ZERO outer padding/shadow
+  // so no rectangular tinted halo appears outside the rounded edge.
   const useNativeDwm = inTauri && frameMode === "win11_dwm";
-  const frameRadius = isMaximized || useNativeDwm ? "0px" : "10px";
-  const outerPadding = isMaximized || useNativeDwm ? "0px" : inTauri ? "4px" : "8px";
+  const frameRadius = isMaximized || useNativeDwm ? "0px" : "12px";
+  const outerPadding = isMaximized || inTauri ? "0px" : "8px";
+  const dateBounds = useMemo(
+    () =>
+      liveSnapshot
+        ? { min: liveSnapshot.minDate, max: liveSnapshot.maxDate }
+        : DATA_DATE_BOUNDS,
+    [liveSnapshot],
+  );
 
   const statusText = refreshing
     ? t.syncing
@@ -497,7 +505,7 @@ function StatusboardShell() {
         style={{
           borderRadius: frameRadius,
           border: isMaximized || useNativeDwm ? "none" : "1px solid var(--window-frame-border)",
-          boxShadow: isMaximized || useNativeDwm ? "none" : "var(--window-shadow)",
+          boxShadow: isMaximized || inTauri ? "none" : "var(--window-shadow)",
           backgroundColor: "var(--bg-canvas)",
           transition: "border-radius 0.2s cubic-bezier(0.22, 1, 0.36, 1)",
         }}
@@ -590,6 +598,8 @@ function StatusboardShell() {
               onRangeChange={setRange}
               onCustomRangeApply={setCustomRange}
               catalog={catalog}
+              pricingSyncMeta={pricingSyncMeta}
+              dateBounds={dateBounds}
               t={t}
               locale={locale}
               approxUsd={refreshSettings.approxUsdPrefix}
@@ -609,6 +619,8 @@ function StatusboardShell() {
               onRangeChange={setRange}
               onCustomRangeApply={setCustomRange}
               catalog={catalog}
+              pricingSyncMeta={pricingSyncMeta}
+              dateBounds={dateBounds}
               t={t}
               locale={locale}
               approxUsd={refreshSettings.approxUsdPrefix}
@@ -631,6 +643,8 @@ function StatusboardShell() {
               onRangeChange={setRange}
               onCustomRangeApply={setCustomRange}
               catalog={catalog}
+              pricingSyncMeta={pricingSyncMeta}
+              dateBounds={dateBounds}
               t={t}
               locale={locale}
               approxUsd={refreshSettings.approxUsdPrefix}

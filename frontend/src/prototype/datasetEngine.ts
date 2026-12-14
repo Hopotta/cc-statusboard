@@ -95,15 +95,24 @@ function isoDateDaysAgo(anchorIso: string, daysAgo: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-/** Build a continuous 182-day (26-week) daily array up to `endDateIso` so the heatmap always fills cleanly. */
+/** Build a continuous daily array covering at least 26 weeks (182 days) and expanding up to 52 weeks when older history exists. */
 function buildContinuousHeatmap(
   dailyMap: Map<string, DailyPoint>,
+  minDateIso: string,
   endDateIso: string,
   selectedAgents: Set<AgentId>,
   catalog: Record<string, ModelRateCard>,
 ): ComputedDailyRow[] {
+  const minMs = Date.parse(`${minDateIso}T00:00:00Z`);
+  const endMs = Date.parse(`${endDateIso}T00:00:00Z`);
+  const spanDays =
+    Number.isFinite(minMs) && Number.isFinite(endMs) && endMs >= minMs
+      ? Math.round((endMs - minMs) / 86400_000) + 1
+      : 182;
+  // Align to whole weeks (min 26 weeks = 182 days, max 52 weeks = 364 days)
+  const totalDays = Math.min(364, Math.max(182, Math.ceil(spanDays / 7) * 7));
   const rows: ComputedDailyRow[] = [];
-  for (let offset = 181; offset >= 0; offset -= 1) {
+  for (let offset = totalDays - 1; offset >= 0; offset -= 1) {
     const date = isoDateDaysAgo(endDateIso, offset);
     const point = dailyMap.get(date);
     if (!point) {
@@ -471,7 +480,13 @@ export function computeDatasetFromSnapshot(
 
   const todayIso = new Date().toISOString().slice(0, 10);
   const yesterdayIso = isoDateDaysAgo(todayIso, 1);
-  const heatmapDaily = buildContinuousHeatmap(dailyMap, maxDate >= todayIso ? maxDate : todayIso, selectedAgents, catalog);
+  const heatmapDaily = buildContinuousHeatmap(
+    dailyMap,
+    snapshot.minDate || isoDateDaysAgo(maxDate, 181),
+    maxDate >= todayIso ? maxDate : todayIso,
+    selectedAgents,
+    catalog,
+  );
   const todayRow = heatmapDaily.find((r) => r.date === todayIso) ?? daily[daily.length - 1];
   const yesterdayRow = heatmapDaily.find((r) => r.date === yesterdayIso) ?? daily[daily.length - 2];
   const promptTotal = totalInput + totalCacheWrite + totalCacheRead;
