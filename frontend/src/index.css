@@ -27,12 +27,12 @@
 
   --text-primary: #16181d;
   --text-secondary: #4b5563;
-  --text-muted: #64748b;
+  --text-muted: #526071;
 
   --accent: #2563eb;
   --accent-soft: rgba(37, 99, 235, 0.11);
   --accent-text: #1d4ed8;
-  --semantic-emerald: #059669;
+  --semantic-emerald: #047857;
   --semantic-emerald-soft: rgba(5, 150, 105, 0.12);
   --semantic-amber: #b45309;
   --semantic-amber-soft: rgba(217, 119, 6, 0.12);
@@ -98,7 +98,6 @@
   --glass-border: rgba(255, 255, 255, 0.1);
   --glass-fg: #ffffff;
   --glass-fg-secondary: #dddddd;
-  --glass-fg-icon: #aaaaaa;
   --glass-fg-hover: #ffffff;
   --glass-hover: rgba(255, 255, 255, 0.1);
   --glass-shadow: 0 14px 40px rgba(0, 0, 0, 0.45), 0 2px 10px rgba(0, 0, 0, 0.25);
@@ -137,6 +136,14 @@
   :root[data-tauri="true"],
   :root[data-tauri="true"] body {
     background-color: transparent !important;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  a:focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
+    outline-offset: 1px;
   }
 }
 
@@ -303,7 +310,7 @@ dialog.glass-modal-dialog::backdrop {
   }
 }
 
-@keyframes popover-in {
+@keyframes popover-in-bottom {
   from {
     opacity: 0;
     transform: translateY(-4px) scale(0.985);
@@ -314,9 +321,55 @@ dialog.glass-modal-dialog::backdrop {
   }
 }
 
+@keyframes popover-in-top {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes drawer-slide-in {
+  from {
+    opacity: 0;
+    transform: translateX(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes modal-fade-in {
+  from {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
 .glass-popover-enter {
-  animation: popover-in 0.14s cubic-bezier(0.22, 1, 0.36, 1);
+  animation: popover-in-bottom 0.14s cubic-bezier(0.22, 1, 0.36, 1);
   transform-origin: top center;
+}
+
+.glass-popover-enter[data-placement="top"] {
+  animation-name: popover-in-top;
+  transform-origin: bottom center;
+}
+
+dialog.glass-drawer-dialog[open] {
+  animation: drawer-slide-in 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+dialog.glass-modal-dialog[open] {
+  animation: modal-fade-in 0.16s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* Heatmap Cell Micro-Response */
@@ -340,6 +393,12 @@ dialog.glass-modal-dialog::backdrop {
   .canvas-ambient,
   .heat-tile {
     transition: none !important;
+  }
+  .glass-popover-enter,
+  .glass-popover-enter[data-placement="top"],
+  dialog.glass-drawer-dialog[open],
+  dialog.glass-modal-dialog[open] {
+    animation: none !important;
   }
   .heat-tile:hover {
     transform: none !important;

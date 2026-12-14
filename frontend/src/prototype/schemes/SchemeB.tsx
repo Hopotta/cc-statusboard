@@ -1,5 +1,4 @@
-import { useRef, useState } from "react";
-import { AGENT_PROFILES } from "../mockData";
+import { useMemo, useRef, useState } from "react";
 import {
   formatCompactTokens,
   formatDuration,
@@ -21,19 +20,19 @@ import { AlertIcon, SettingsIcon } from "../icons";
 import {
   CompactHeatmap,
   HourlyRhythmChart,
-  SessionInspectorBody,
   TokenMixBar,
   TokenTrendChart,
 } from "../components/VisualPrimitives";
-import { GlassDrawer } from "../components/GlassDrawer";
+import { SessionDrawer } from "../components/SessionDrawer";
 import { GlassPopover } from "../components/GlassPopover";
 import { RangePicker } from "../components/RangePicker";
+import { useAgentMap, useProgressiveList } from "../hooks/useListHelpers";
 
 type BentoFocus = "matrix" | "trends" | "models" | "sessions";
 
 export function SchemeB({
   dataset,
-  agents = AGENT_PROFILES,
+  agents = [],
   selectedAgents,
   onToggleAgent,
   onSelectAllAgents,
@@ -72,12 +71,25 @@ export function SchemeB({
   const [agentMenuOpen, setAgentMenuOpen] = useState(false);
   const [drawerSession, setDrawerSession] = useState<ComputedSessionRow | null>(null);
   const agentTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const agentMap = useAgentMap(agents);
 
-  const activeAgentsList = agents.filter((a) => a.state !== "not_detected");
+  const activeAgentsList = useMemo(
+    () => agents.filter((a) => a.state !== "not_detected"),
+    [agents],
+  );
+  const activeSelectedCount = useMemo(
+    () => activeAgentsList.filter((a) => selectedAgents.has(a.id)).length,
+    [activeAgentsList, selectedAgents],
+  );
   const maxAgentTokens = Math.max(
     1,
     ...activeAgentsList.map((a) => dataset.agentTotals[a.id].tokens),
   );
+  const {
+    visibleItems: visibleSessions,
+    hasMore: hasMoreSessions,
+    sentinelRef: sessionsSentinelRef,
+  } = useProgressiveList(dataset.sessions);
 
   return (
     <div className="canvas-ambient desktop-scroll relative h-full overflow-y-auto">
@@ -85,7 +97,7 @@ export function SchemeB({
       <div className="pointer-events-none sticky top-3.5 z-30 flex justify-center px-4">
         <nav
           aria-label="Primary navigation"
-          className="glass-floating pointer-events-auto relative flex flex-wrap items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[13px]"
+          className="glass-floating pointer-events-auto relative flex max-w-full flex-nowrap items-center gap-1 whitespace-nowrap rounded-full px-2 py-1.5 text-[12.5px]"
         >
           {(
             [
@@ -100,13 +112,13 @@ export function SchemeB({
               type="button"
               data-active={focus === id}
               onClick={() => setFocus(id)}
-              className="glass-btn rounded-full px-3 py-1 font-medium"
+              className="glass-btn shrink-0 whitespace-nowrap rounded-full px-2.5 py-1 font-medium"
             >
               {label}
             </button>
           ))}
 
-          <span className="mx-1 h-4 w-px" style={{ backgroundColor: "var(--glass-border)" }} />
+          <span className="mx-0.5 h-4 w-px shrink-0" style={{ backgroundColor: "var(--glass-border)" }} />
 
           {/* Agent Filter Trigger — popover renders outside nav via GlassPopover Portal so backdrop-filter samples live Bento tiles */}
           <button
@@ -115,7 +127,7 @@ export function SchemeB({
             data-active={agentMenuOpen}
             aria-expanded={agentMenuOpen}
             onClick={() => setAgentMenuOpen((v) => !v)}
-            className="glass-btn inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-medium"
+            className="glass-btn inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[12px] font-medium"
           >
             <span className="flex -space-x-1">
               {activeAgentsList
@@ -129,7 +141,9 @@ export function SchemeB({
                   />
                 ))}
             </span>
-            <span className="tnum">Agent ({selectedAgents.size})</span>
+            <span className="tnum">
+              {t.agentFilterLabel} ({activeSelectedCount})
+            </span>
           </button>
 
           <span className="mx-0.5 h-4 w-px" style={{ backgroundColor: "var(--glass-border)" }} />
@@ -180,7 +194,7 @@ export function SchemeB({
                 color: "var(--accent-text)",
               }}
             >
-              {selectedAgents.size}/{activeAgentsList.length}
+              {activeSelectedCount}/{activeAgentsList.length}
             </span>
           </div>
           <button
@@ -496,10 +510,10 @@ export function SchemeB({
               </div>
               <div className="divide-y" style={{ borderColor: "var(--border-hairline)" }}>
                 {dataset.sessions.slice(0, 5).map((s) => {
-                  const ag = agents.find((a) => a.id === s.agentId);
+                  const ag = agentMap.get(s.agentId);
                   return (
                     <button
-                      key={s.id}
+                      key={`${s.agentId}:${s.id}`}
                       type="button"
                       onClick={() => setDrawerSession(s)}
                       className="flex w-full items-center justify-between gap-3 py-2 text-left"
@@ -637,11 +651,11 @@ export function SchemeB({
               {t.allSessions}
             </h2>
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              {dataset.sessions.map((s) => {
-                const ag = agents.find((a) => a.id === s.agentId);
+              {visibleSessions.map((s) => {
+                const ag = agentMap.get(s.agentId);
                 return (
                   <button
-                    key={s.id}
+                    key={`${s.agentId}:${s.id}`}
                     type="button"
                     onClick={() => setDrawerSession(s)}
                     className="rounded-xl p-4 text-left"
@@ -678,31 +692,20 @@ export function SchemeB({
                 );
               })}
             </div>
+            {hasMoreSessions && <div ref={sessionsSentinelRef} className="h-6" />}
           </section>
         )}
       </main>
 
-      <GlassDrawer
-        open={Boolean(drawerSession)}
-        title={t.sessionDetailTitle}
-        subtitle={drawerSession ? `${drawerSession.project} · ${drawerSession.displayModelId}` : undefined}
+      <SessionDrawer
+        session={drawerSession}
+        catalog={catalog}
+        pricingSyncMeta={pricingSyncMeta}
+        t={t}
+        approxUsd={approxUsd}
         onClose={() => setDrawerSession(null)}
-      >
-        {drawerSession && (
-          <SessionInspectorBody
-            session={drawerSession}
-            rateCard={catalog[drawerSession.displayModelId] ?? catalog[drawerSession.modelId]}
-            catalogVersion={pricingSyncMeta?.catalogVersion}
-            catalogSource={pricingSyncMeta?.source}
-            t={t}
-            approxUsd={approxUsd}
-            onOpenPricing={(mid) => {
-              setDrawerSession(null);
-              onOpenPricing(mid);
-            }}
-          />
-        )}
-      </GlassDrawer>
+        onOpenPricing={onOpenPricing}
+      />
     </div>
   );
 }

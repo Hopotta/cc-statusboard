@@ -1,4 +1,4 @@
-use crate::util::json_u64;
+use crate::util::{extract_utc_day, json_u64};
 use crate::ProviderScanOutput;
 use serde_json::Value;
 use statusboard_domain::{
@@ -29,6 +29,7 @@ pub fn merge_legacy_archives(outputs: &mut [ProviderScanOutput]) {
 }
 
 pub fn merge_legacy_archives_from_paths(outputs: &mut [ProviderScanOutput], paths: &[PathBuf]) {
+    let mut merged_summary_agents: HashSet<AgentId> = HashSet::new();
     for path in paths {
         if !path.exists() {
             continue;
@@ -46,7 +47,10 @@ pub fn merge_legacy_archives_from_paths(outputs: &mut [ProviderScanOutput], path
                 .iter_mut()
                 .find(|o| o.profile.id == AgentId::ClaudeCode)
             {
-                merge_single_agent_artifact(claude_out, artifact);
+                let include_summaries = !merged_summary_agents.contains(&AgentId::ClaudeCode);
+                if merge_single_agent_artifact(claude_out, artifact, include_summaries) {
+                    merged_summary_agents.insert(AgentId::ClaudeCode);
+                }
             }
             continue;
         }
@@ -60,14 +64,21 @@ pub fn merge_legacy_archives_from_paths(outputs: &mut [ProviderScanOutput], path
                     _ => continue,
                 };
                 if let Some(out) = outputs.iter_mut().find(|o| o.profile.id == target_id) {
-                    merge_single_agent_artifact(out, artifact);
+                    let include_summaries = !merged_summary_agents.contains(&target_id);
+                    if merge_single_agent_artifact(out, artifact, include_summaries) {
+                        merged_summary_agents.insert(target_id);
+                    }
                 }
             }
         }
     }
 }
 
-fn merge_single_agent_artifact(out: &mut ProviderScanOutput, artifact: &Value) {
+fn merge_single_agent_artifact(
+    out: &mut ProviderScanOutput,
+    artifact: &Value,
+    include_summaries: bool,
+) -> bool {
     let live_session_ids: HashSet<String> = out.sessions.iter().map(|s| s.id.clone()).collect();
     let live_days: HashSet<String> = out
         .daily_tokens
@@ -116,10 +127,14 @@ fn merge_single_agent_artifact(out: &mut ProviderScanOutput, artifact: &Value) {
     // 1. Merge non-overlapping UTC days from `dailyActivity`
     if let Some(daily) = artifact.get("dailyActivity").and_then(Value::as_array) {
         for row in daily {
-            let Some(date) = row.get("date").and_then(Value::as_str) else {
+            let Some(date_str) = row
+                .get("date")
+                .and_then(Value::as_str)
+                .and_then(extract_utc_day)
+            else {
                 continue;
             };
-            if date.len() < 10 || live_days.contains(date) {
+            if live_days.contains(&date_str) {
                 continue;
             }
             let day_buckets = TokenBuckets {
@@ -136,7 +151,6 @@ fn merge_single_agent_artifact(out: &mut ProviderScanOutput, artifact: &Value) {
             }
 
             added_days += 1;
-            let date_str = date[..10].to_string();
             earliest_added_day = Some(match earliest_added_day {
                 Some(prev) if prev <= date_str => prev,
                 _ => date_str.clone(),
@@ -231,27 +245,29 @@ fn merge_single_agent_artifact(out: &mut ProviderScanOutput, artifact: &Value) {
     }
 
     if added_sessions > 0 || added_days > 0 {
-        // Merge archived hourly task rhythm if live data only covers recent days
-        if let Some(hourly) = artifact
-            .get("tasks")
-            .and_then(|t| t.get("hourlyTasks"))
-            .and_then(Value::as_array)
-        {
-            for (h, val) in hourly.iter().enumerate().take(24) {
-                out.hourly_tasks[h] = out.hourly_tasks[h].saturating_add(json_u64(Some(val)));
+        // Merge archived hourly task rhythm & prompt categories at most once per agent across archive files
+        if include_summaries {
+            if let Some(hourly) = artifact
+                .get("tasks")
+                .and_then(|t| t.get("hourlyTasks"))
+                .and_then(Value::as_array)
+            {
+                for (h, val) in hourly.iter().enumerate().take(24) {
+                    out.hourly_tasks[h] = out.hourly_tasks[h].saturating_add(json_u64(Some(val)));
+                }
             }
-        }
-        if let Some(cats) = artifact
-            .get("advanced")
-            .and_then(|a| a.get("promptCategories"))
-            .and_then(|p| p.get("categories"))
-            .and_then(Value::as_array)
-        {
-            for c in cats {
-                if let Some(slug) = c.get("slug").and_then(Value::as_str) {
-                    let cnt = json_u64(c.get("count"));
-                    if cnt > 0 {
-                        *out.prompt_categories.entry(slug.to_string()).or_insert(0) += cnt;
+            if let Some(cats) = artifact
+                .get("advanced")
+                .and_then(|a| a.get("promptCategories"))
+                .and_then(|p| p.get("categories"))
+                .and_then(Value::as_array)
+            {
+                for c in cats {
+                    if let Some(slug) = c.get("slug").and_then(Value::as_str) {
+                        let cnt = json_u64(c.get("count"));
+                        if cnt > 0 {
+                            *out.prompt_categories.entry(slug.to_string()).or_insert(0) += cnt;
+                        }
                     }
                 }
             }
@@ -268,7 +284,9 @@ fn merge_single_agent_artifact(out: &mut ProviderScanOutput, artifact: &Value) {
                 "Includes local archived history since {since} (+{added_sessions} sessions)"
             ));
         }
+        return true;
     }
+    false
 }
 
 fn distribute_buckets_across_models(
@@ -371,4 +389,71 @@ fn extract_session_buckets(
             reasoning: 0,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::claude_code::ClaudeCodeProvider;
+    use crate::AgentProvider;
+    use tempfile::TempDir;
+
+    #[test]
+    fn normalizes_iso_dates_and_avoids_double_adding_summaries_across_two_archives() {
+        let dir = TempDir::new().unwrap();
+        let arch1 = dir.path().join("statusboard.json");
+        let arch2 = dir.path().join(".recovered_claude_history.json");
+
+        let artifact = r#"{
+            "models": [{"modelName": "claude-sonnet-4-5", "totalTokens": 1000}],
+            "tokens": {"input": 400, "output": 200, "cacheCreation": 100, "cacheRead": 300},
+            "dailyActivity": [
+                {"date": "2026-09-29T00:00:00Z", "inputTokens": 500, "outputTokens": 100, "tasks": 3, "activeSeconds": 120},
+                {"date": "2026-05-01T12:00:00Z", "inputTokens": 400, "outputTokens": 200, "tasks": 2, "activeSeconds": 90}
+            ],
+            "sessions": [
+                {"sessionId": "arch-1", "project": "demo", "tokens": 600, "tasks": 2, "activeSeconds": 90, "firstTs": "2026-05-01T08:00:00Z", "lastTs": "2026-05-01T08:02:00Z"}
+            ],
+            "tasks": {"hourlyTasks": [1,0,0,0,0,0,0,0,5,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]},
+            "advanced": {"promptCategories": {"categories": [{"slug": "bugfix", "count": 4}]}}
+        }"#;
+
+        fs::write(&arch1, format!(r#"{{"agentData":{{"claude-code":{artifact}}}}}"#)).unwrap();
+        // Second archive has a different old session + same summary block -> hourly/categories must not double!
+        let artifact2 = r#"{
+            "models": [{"modelName": "claude-sonnet-4-5", "totalTokens": 1000}],
+            "tokens": {"input": 400, "output": 200, "cacheCreation": 100, "cacheRead": 300},
+            "dailyActivity": [
+                {"date": "2026-04-10", "inputTokens": 200, "outputTokens": 100, "tasks": 1, "activeSeconds": 60}
+            ],
+            "sessions": [
+                {"sessionId": "arch-2", "project": "demo", "tokens": 300, "tasks": 1, "activeSeconds": 60, "firstTs": "2026-04-10T08:00:00Z", "lastTs": "2026-04-10T08:01:00Z"}
+            ],
+            "tasks": {"hourlyTasks": [1,0,0,0,0,0,0,0,5,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]},
+            "advanced": {"promptCategories": {"categories": [{"slug": "bugfix", "count": 4}]}}
+        }"#;
+        fs::write(&arch2, format!(r#"{{"artifact":{artifact2}}}"#)).unwrap();
+
+        let mut claude = ProviderScanOutput::empty(
+            AgentId::ClaudeCode,
+            "jsonl",
+            String::new(),
+            ClaudeCodeProvider.capabilities(),
+            None,
+        );
+        // Live scan already has 2026-09-29 -> ISO date "2026-09-29T00:00:00Z" in arch1 must be skipped!
+        claude.daily_tasks.insert("2026-09-29".to_string(), 10);
+
+        let mut outputs = vec![claude];
+        merge_legacy_archives_from_paths(&mut outputs, &[arch1, arch2]);
+
+        let out = &outputs[0];
+        assert_eq!(out.daily_tasks.get("2026-09-29").copied(), Some(10));
+        assert_eq!(out.daily_tasks.get("2026-05-01").copied(), Some(2));
+        assert_eq!(out.daily_tasks.get("2026-04-10").copied(), Some(1));
+        assert_eq!(out.sessions.len(), 2);
+        // Hourly & prompt category summaries merged once, NOT doubled to 10 and 8
+        assert_eq!(out.hourly_tasks[8], 5);
+        assert_eq!(out.prompt_categories.get("bugfix").copied(), Some(4));
+    }
 }

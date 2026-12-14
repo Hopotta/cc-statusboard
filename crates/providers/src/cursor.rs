@@ -122,18 +122,22 @@ pub fn scan_cursor_db(db_path: &Path, capabilities: CapabilityFlags) -> Provider
                 let mut buckets = TokenBuckets::default();
                 if let Some(usage_obj) = v.get("usageData").and_then(Value::as_object) {
                     for entry in usage_obj.values() {
-                        buckets.input += json_u64(
+                        buckets.input = buckets.input.saturating_add(json_u64(
                             entry
                                 .get("inputTokens")
                                 .or_else(|| entry.get("promptTokens")),
-                        );
-                        buckets.output += json_u64(
+                        ));
+                        buckets.output = buckets.output.saturating_add(json_u64(
                             entry
                                 .get("outputTokens")
                                 .or_else(|| entry.get("completionTokens")),
-                        );
-                        buckets.cache_read += json_u64(entry.get("cacheReadTokens"));
-                        buckets.cache_write += json_u64(entry.get("cacheWriteTokens"));
+                        ));
+                        buckets.cache_read = buckets
+                            .cache_read
+                            .saturating_add(json_u64(entry.get("cacheReadTokens")));
+                        buckets.cache_write = buckets
+                            .cache_write
+                            .saturating_add(json_u64(entry.get("cacheWriteTokens")));
                     }
                 }
 

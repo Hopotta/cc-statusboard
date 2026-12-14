@@ -9,6 +9,9 @@ description = "Local-first Coding Agent telemetry desktop dashboard"
 name = "statusboard_app_lib"
 crate-type = ["rlib"]
 
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
@@ -38,5 +41,4 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_System_LibraryLoader",
-    "Win32_UI_WindowsAndMessaging",
 ] }

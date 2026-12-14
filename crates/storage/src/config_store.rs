@@ -1,11 +1,13 @@
+use chrono::Utc;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use statusboard_domain::{AppSettings, ModelRateCard};
 use statusboard_pricing::PricingSyncMeta;
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
 
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -54,31 +56,46 @@ pub struct StoredPricingCache {
     pub remote_rates: BTreeMap<String, ModelRateCard>,
 }
 
-/// Crash-safe atomic JSON writer: write temp file -> `sync_all` -> rename over target.
+/// Crash-safe atomic JSON writer: unique temp file in target directory -> `sync_all` -> atomic `persist`.
 pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp_path = path.with_extension("json.tmp");
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
     let serialized = serde_json::to_vec_pretty(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(&serialized)?;
-        f.sync_all()?;
-    }
-    // On Windows, `fs::rename` fails if destination exists on older filesystems/locks; remove fallback
-    if fs::rename(&tmp_path, path).is_err() {
-        let _ = fs::remove_file(path);
-        fs::rename(&tmp_path, path)?;
-    }
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(&serialized)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 
 fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
-    match fs::read_to_string(path) {
-        Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-        Err(_) => T::default(),
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(_) => return T::default(),
+    };
+    match serde_json::from_str(&raw) {
+        Ok(val) => val,
+        Err(err) => {
+            let stamp = Utc::now().format("%Y%m%d%H%M%S");
+            let backup = PathBuf::from(format!("{}.corrupt-{stamp}", path.display()));
+            if let Err(rename_err) = fs::rename(path, &backup) {
+                tracing::warn!(
+                    path = %path.display(),
+                    "corrupt JSON config ({err}); failed to quarantine backup: {rename_err}"
+                );
+            } else {
+                tracing::warn!(
+                    path = %path.display(),
+                    backup = %backup.display(),
+                    "corrupt JSON config ({err}); quarantined original and restored defaults"
+                );
+            }
+            T::default()
+        }
     }
 }
 
@@ -121,5 +138,36 @@ impl ConfigStore {
 
     pub fn save_remote_pricing_cache(&self, cache: &StoredPricingCache) -> std::io::Result<()> {
         atomic_write_json(&self.paths.remote_pricing_cache_file(), cache)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn atomic_write_replaces_safely_and_corrupt_json_is_quarantined() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("settings.json");
+
+        let s = AppSettings {
+            locale: "en".into(),
+            ..Default::default()
+        };
+        atomic_write_json(&target, &s).unwrap();
+        let loaded: AppSettings = read_json_or_default(&target);
+        assert_eq!(loaded.locale, "en");
+
+        // Corrupt the JSON file -> read_json_or_default must back up `.corrupt-*` and return default
+        fs::write(&target, b"{ not valid json").unwrap();
+        let recovered: AppSettings = read_json_or_default(&target);
+        assert_eq!(recovered.locale, "zh-CN");
+        let backups: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
     }
 }

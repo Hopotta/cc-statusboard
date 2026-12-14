@@ -1,30 +1,33 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  AGENT_PROFILES,
-  DATA_DATE_BOUNDS,
-  INITIAL_RATE_CATALOG,
-  SAMPLE_SESSIONS,
-  computeDataset,
-} from "./prototype/mockData";
+import { ALL_AGENT_IDS, DEFAULT_DATE_BOUNDS, EMPTY_DATASET } from "./prototype/agentMeta";
 import { computeDatasetFromSnapshot } from "./prototype/datasetEngine";
+import { resolveRateCard } from "./prototype/pricingEngine";
 import {
+  getBundledCatalog,
   getInitialPricingSyncMeta,
   isDailySyncDue,
   loadStoredPricingCache,
   syncRemotePricingCatalog,
   type PricingSyncMeta,
 } from "./prototype/pricingSync";
-import { isTauriRuntime, listenSnapshotUpdates, tauriApi } from "./prototype/tauriBridge";
+import {
+  isTauriRuntime,
+  listenSnapshotUpdates,
+  listenWindowState,
+  tauriApi,
+} from "./prototype/tauriBridge";
 import { getDict, type Locale } from "./prototype/i18n";
 import type {
   AgentId,
   AgentProfile,
+  ComputedDataset,
   CustomDateRange,
   ModelRateCard,
   PersistedAppSettings,
   PrototypeScheme,
   RefreshSettings,
   ResolvedTheme,
+  SessionRecord,
   TelemetrySnapshot,
   ThemePreference,
   TimeRange,
@@ -43,9 +46,7 @@ import { SchemeA } from "./prototype/schemes/SchemeA";
 import { SchemeB } from "./prototype/schemes/SchemeB";
 import { SchemeC } from "./prototype/schemes/SchemeC";
 
-const DEFAULT_CONNECTED_IDS = AGENT_PROFILES.filter(
-  (a) => a.state !== "not_detected",
-).map((a) => a.id);
+type MockModule = typeof import("./prototype/mockData");
 
 function useSystemTheme(): ResolvedTheme {
   const [sys, setSys] = useState<ResolvedTheme>(() =>
@@ -79,16 +80,38 @@ function StatusboardShell() {
   const [isMaximized, setIsMaximized] = useState(false);
 
   const [liveSnapshot, setLiveSnapshot] = useState<TelemetrySnapshot | null>(null);
+  const [mockModule, setMockModule] = useState<MockModule | null>(null);
+  const [bootstrapReady, setBootstrapReady] = useState(!inTauri);
+
   const [range, setRange] = useState<TimeRange>("90d");
   const [customRange, setCustomRange] = useState<CustomDateRange>({
     start: "2026-11-15",
-    end: DATA_DATE_BOUNDS.max,
+    end: DEFAULT_DATE_BOUNDS.max,
   });
 
-  const activeAgents: AgentProfile[] = useMemo(
-    () => (liveSnapshot ? liveSnapshot.agents : AGENT_PROFILES),
-    [liveSnapshot],
-  );
+  // Load preview mock data ONLY when running outside Tauri (browser dev preview)
+  useEffect(() => {
+    if (inTauri) return;
+    let active = true;
+    void import("./prototype/mockData").then((mod) => {
+      if (!active) return;
+      setMockModule(mod);
+      setCustomRange({ start: "2026-11-15", end: mod.DATA_DATE_BOUNDS.max });
+      const connected = mod.AGENT_PROFILES.filter((a) => a.state !== "not_detected").map(
+        (a) => a.id,
+      );
+      setSelectedAgents(new Set<AgentId>(connected));
+    });
+    return () => {
+      active = false;
+    };
+  }, [inTauri]);
+
+  const activeAgents: AgentProfile[] = useMemo(() => {
+    if (liveSnapshot) return liveSnapshot.agents;
+    if (!inTauri && mockModule) return mockModule.AGENT_PROFILES;
+    return [];
+  }, [liveSnapshot, inTauri, mockModule]);
 
   const connectedAgentIds = useMemo(() => {
     const list = activeAgents
@@ -98,16 +121,22 @@ function StatusboardShell() {
   }, [activeAgents]);
 
   const [selectedAgents, setSelectedAgents] = useState<Set<AgentId>>(
-    () => new Set<AgentId>(DEFAULT_CONNECTED_IDS),
+    () => new Set<AgentId>(ALL_AGENT_IDS),
   );
   const initializedAgentsRef = useRef(false);
+  const initializedRangeRef = useRef(false);
 
   const [projectFilter, setProjectFilter] = useState<string | null>(null);
   const [catalog, setCatalog] = useState<Record<string, ModelRateCard>>(() => {
+    const bundled = getBundledCatalog();
+    if (inTauri) return bundled;
     const cached = loadStoredPricingCache();
-    return cached ? { ...INITIAL_RATE_CATALOG, ...cached.remoteRates } : INITIAL_RATE_CATALOG;
+    return cached ? { ...bundled, ...cached.remoteRates } : bundled;
   });
   const [pricingSyncMeta, setPricingSyncMeta] = useState<PricingSyncMeta>(getInitialPricingSyncMeta);
+  const pricingSyncMetaRef = useRef(pricingSyncMeta);
+  pricingSyncMetaRef.current = pricingSyncMeta;
+
   const [pricingSyncing, setPricingSyncing] = useState(false);
   const [pricingModelId, setPricingModelId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -145,10 +174,20 @@ function StatusboardShell() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  // Bootstrap native Tauri v2 state (<300ms cache-first) & subscribe to background scan updates
+  // Signal native window reveal right after first hydrated frame to eliminate white/mock flash
+  useEffect(() => {
+    if (!inTauri || !bootstrapReady) return;
+    const raf = window.requestAnimationFrame(() => {
+      void tauriApi.windowReady().catch(() => {});
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [inTauri, bootstrapReady]);
+
+  // Bootstrap native Tauri v2 state (<300ms cache-first) & subscribe to background scan + window state updates
   useEffect(() => {
     if (!inTauri) return;
-    let unlisten: (() => void) | null = null;
+    let unlistenSnap: (() => void) | null = null;
+    let unlistenWin: (() => void) | null = null;
     let cancelled = false;
 
     const applySnapshot = (snap: TelemetrySnapshot) => {
@@ -163,7 +202,9 @@ function StatusboardShell() {
           setSelectedAgents(new Set<AgentId>(connected));
         }
       }
-      if (snap.maxDate) {
+      // Initialize customRange once from real snapshot bounds; never clobber user's active custom range
+      if (!initializedRangeRef.current && snap.maxDate) {
+        initializedRangeRef.current = true;
         setCustomRange((prev) => ({
           start: prev.start <= snap.maxDate ? prev.start : snap.minDate,
           end: snap.maxDate,
@@ -173,9 +214,14 @@ function StatusboardShell() {
 
     void (async () => {
       try {
-        unlisten = await listenSnapshotUpdates((snap) => {
+        unlistenSnap = await listenSnapshotUpdates((snap) => {
           setRefreshing(false);
           applySnapshot(snap);
+        });
+        unlistenWin = await listenWindowState((winState) => {
+          if (!cancelled) {
+            setIsMaximized(winState.isMaximized);
+          }
         });
         const boot = await tauriApi.getBootstrapState();
         if (cancelled) return;
@@ -197,6 +243,7 @@ function StatusboardShell() {
           setCatalog(boot.catalog);
         }
         setPricingSyncMeta(boot.pricingSyncMeta);
+        pricingSyncMetaRef.current = boot.pricingSyncMeta;
         if (boot.snapshot) {
           applySnapshot(boot.snapshot);
         } else {
@@ -205,14 +252,17 @@ function StatusboardShell() {
         const maxState = await tauriApi.windowIsMaximized();
         if (!cancelled) setIsMaximized(maxState);
         bootstrappedRef.current = true;
+        setBootstrapReady(true);
       } catch (err) {
         console.error("Bootstrap IPC failed:", err);
+        setBootstrapReady(true);
       }
     })();
 
     return () => {
       cancelled = true;
-      if (unlisten) unlisten();
+      if (unlistenSnap) unlistenSnap();
+      if (unlistenWin) unlistenWin();
     };
   }, [inTauri]);
 
@@ -275,8 +325,7 @@ function StatusboardShell() {
     setRefreshing(true);
     if (inTauri) {
       try {
-        const snap = await tauriApi.triggerRefresh();
-        if (snap) setLiveSnapshot(snap);
+        await tauriApi.triggerRefresh();
         showToast(t.syncDoneToast);
       } catch (err) {
         showToast(String(err));
@@ -291,6 +340,9 @@ function StatusboardShell() {
     }, 320);
   }, [inTauri, showToast, t.syncDoneToast]);
 
+  const catalogRef = useRef(catalog);
+  catalogRef.current = catalog;
+
   const handleSyncPricing = useCallback(
     async (silent = false) => {
       setPricingSyncing(true);
@@ -299,14 +351,16 @@ function StatusboardShell() {
           const res = await tauriApi.syncRemotePricing();
           setCatalog(res.catalog);
           setPricingSyncMeta(res.meta);
+          pricingSyncMetaRef.current = res.meta;
           if (!silent) {
             showToast(res.offlineFallback ? t.priceOfflineToast : t.priceUpdateToast);
           }
           return;
         }
-        const res = await syncRemotePricingCatalog(catalog);
+        const res = await syncRemotePricingCatalog(catalogRef.current);
         setCatalog(res.catalog);
         setPricingSyncMeta(res.meta);
+        pricingSyncMetaRef.current = res.meta;
         if (!silent) {
           showToast(res.offlineFallback ? t.priceOfflineToast : t.priceUpdateToast);
         }
@@ -314,23 +368,22 @@ function StatusboardShell() {
         setPricingSyncing(false);
       }
     },
-    [inTauri, catalog, showToast, t.priceOfflineToast, t.priceUpdateToast],
+    [inTauri, showToast, t.priceOfflineToast, t.priceUpdateToast],
   );
 
-  // Daily automatic pricing catalog sync (once per 24h when enabled)
+  // Daily automatic pricing catalog sync (waits for Tauri bootstrap and always reads latest meta ref)
   useEffect(() => {
-    if (!refreshSettings.autoDailyPricingSync) return;
-    if (isDailySyncDue(pricingSyncMeta)) {
+    if (!bootstrapReady || !refreshSettings.autoDailyPricingSync) return;
+    if (isDailySyncDue(pricingSyncMetaRef.current)) {
       void handleSyncPricing(true);
     }
     const timer = window.setInterval(() => {
-      if (isDailySyncDue(pricingSyncMeta)) {
+      if (isDailySyncDue(pricingSyncMetaRef.current)) {
         void handleSyncPricing(true);
       }
     }, 60 * 60 * 1000);
     return () => window.clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshSettings.autoDailyPricingSync]);
+  }, [bootstrapReady, refreshSettings.autoDailyPricingSync, handleSyncPricing]);
 
   // Global desktop keyboard shortcuts
   useEffect(() => {
@@ -356,7 +409,7 @@ function StatusboardShell() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [triggerSync, handleSchemeChange]);
 
-  const dataset = useMemo(() => {
+  const dataset: ComputedDataset = useMemo(() => {
     if (liveSnapshot) {
       return computeDatasetFromSnapshot(
         liveSnapshot,
@@ -367,14 +420,23 @@ function StatusboardShell() {
         customRange,
       );
     }
-    return computeDataset(
-      selectedAgents,
-      range,
-      catalog,
-      scheme === "C" ? projectFilter : null,
-      customRange,
-    );
-  }, [liveSnapshot, selectedAgents, range, catalog, scheme, projectFilter, customRange]);
+    if (!inTauri && mockModule) {
+      return mockModule.computeDataset(
+        selectedAgents,
+        range,
+        catalog,
+        scheme === "C" ? projectFilter : null,
+        customRange,
+      );
+    }
+    return EMPTY_DATASET;
+  }, [liveSnapshot, inTauri, mockModule, selectedAgents, range, catalog, scheme, projectFilter, customRange]);
+
+  const allSessionsForTree: SessionRecord[] = useMemo(() => {
+    if (liveSnapshot) return liveSnapshot.sessions;
+    if (!inTauri && mockModule) return mockModule.SAMPLE_SESSIONS;
+    return [];
+  }, [liveSnapshot, inTauri, mockModule]);
 
   const handleToggleAgent = useCallback((id: AgentId) => {
     setSelectedAgents((prev) => {
@@ -422,8 +484,7 @@ function StatusboardShell() {
     }
     setRefreshing(true);
     try {
-      const snap = await tauriApi.rebuildCache();
-      if (snap) setLiveSnapshot(snap);
+      await tauriApi.rebuildCache();
       showToast(t.rebuildCacheToast);
     } catch (err) {
       showToast(String(err));
@@ -471,18 +532,15 @@ function StatusboardShell() {
   }, [inTauri, showToast, t.trayNotice]);
 
   // Windows 11 native DWM already supplies hardware rounded corners + shadow;
-  // Windows 10 transparent composited mode draws full-bleed rounded corners with ZERO outer padding/shadow
-  // so no rectangular tinted halo appears outside the rounded edge.
+  // Windows 10 transparent composited mode draws full-bleed rounded corners with ZERO outer padding/shadow.
   const useNativeDwm = inTauri && frameMode === "win11_dwm";
   const frameRadius = isMaximized || useNativeDwm ? "0px" : "12px";
   const outerPadding = isMaximized || inTauri ? "0px" : "8px";
-  const dateBounds = useMemo(
-    () =>
-      liveSnapshot
-        ? { min: liveSnapshot.minDate, max: liveSnapshot.maxDate }
-        : DATA_DATE_BOUNDS,
-    [liveSnapshot],
-  );
+  const dateBounds = useMemo(() => {
+    if (liveSnapshot) return { min: liveSnapshot.minDate, max: liveSnapshot.maxDate };
+    if (!inTauri && mockModule) return mockModule.DATA_DATE_BOUNDS;
+    return DEFAULT_DATE_BOUNDS;
+  }, [liveSnapshot, inTauri, mockModule]);
 
   const statusText = refreshing
     ? t.syncing
@@ -490,16 +548,20 @@ function StatusboardShell() {
       ? `${t.syncIdle} · ${liveSnapshot.scanDurationMs}ms`
       : t.syncIdle;
 
+  const resolvedOverrideRateCard = useMemo(
+    () => (pricingModelId ? resolveRateCard(pricingModelId, catalog).rate : undefined),
+    [pricingModelId, catalog],
+  );
+
   return (
     <div
       className="flex h-screen w-screen flex-col overflow-hidden"
       style={{
         padding: outerPadding,
         backgroundColor: inTauri ? "transparent" : "var(--bg-desktop)",
-        transition: "padding 0.2s cubic-bezier(0.22, 1, 0.36, 1)",
       }}
     >
-      {/* Frameless Rounded Window Shell (Win10/11 auto-adapted; maximized -> square) */}
+      {/* Frameless Rounded Window Shell (Win10/11 auto-adapted; maximized -> instant square) */}
       <div
         className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
         style={{
@@ -507,150 +569,166 @@ function StatusboardShell() {
           border: isMaximized || useNativeDwm ? "none" : "1px solid var(--window-frame-border)",
           boxShadow: isMaximized || inTauri ? "none" : "var(--window-shadow)",
           backgroundColor: "var(--bg-canvas)",
-          transition: "border-radius 0.2s cubic-bezier(0.22, 1, 0.36, 1)",
         }}
       >
-        {/* Minimal 38px Frameless Titlebar */}
-        <header
-          data-tauri-drag-region
-          className="glass-bar z-40 flex h-[38px] shrink-0 select-none items-center justify-between pl-4"
-          onDoubleClick={() => void handleToggleMaximize()}
-        >
-          <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-3">
-            <span
+        {/* Minimal 38px Frameless Titlebar with 3px non-drag top resize strip when restored */}
+        <div className="glass-bar z-40 shrink-0 select-none">
+          {!isMaximized && inTauri && <div className="h-[3px] w-full" />}
+          <header
+            data-tauri-drag-region
+            className="flex items-center justify-between pl-4"
+            style={{ height: !isMaximized && inTauri ? "35px" : "38px" }}
+          >
+            <div
               data-tauri-drag-region
-              className="text-[13.5px] font-semibold tracking-tight"
-              style={{ color: "var(--glass-fg)" }}
+              className="flex min-w-0 flex-1 items-center gap-3"
+              onDoubleClick={!inTauri ? () => void handleToggleMaximize() : undefined}
             >
-              {t.appName}
-            </span>
-            <span
-              data-tauri-drag-region
-              className="tnum text-[11.5px]"
-              style={{ color: "var(--text-muted)" }}
-            >
-              {statusText}
-            </span>
-          </div>
-
-          <div className="flex items-center">
-            <div className="mr-1.5 flex items-center gap-0.5">
-              <button
-                type="button"
-                onClick={() => void triggerSync()}
-                title={t.refreshTooltip}
-                aria-label={t.refreshTooltip}
-                className="glass-btn inline-flex h-7 w-7 items-center justify-center rounded-md"
+              <span
+                data-tauri-drag-region
+                className="text-[13.5px] font-semibold tracking-tight"
+                style={{ color: "var(--glass-fg)" }}
               >
-                <RefreshIcon
-                  size={14}
-                  style={{
-                    transform: refreshing ? "rotate(180deg)" : "rotate(0deg)",
-                    transition: "transform 0.35s ease",
-                  }}
-                />
-              </button>
+                {t.appName}
+              </span>
+              <span
+                data-tauri-drag-region
+                className="tnum text-[11.5px]"
+                style={{ color: "var(--text-muted)" }}
+              >
+                {statusText}
+              </span>
             </div>
 
-            <div className="flex items-center" style={{ borderLeft: "1px solid var(--glass-border)" }}>
-              <button
-                type="button"
-                aria-label={t.minimizeTooltip}
-                title={t.minimizeTooltip}
-                onClick={handleMinimize}
-                className="win-caption-btn"
-              >
-                <WinMinimizeIcon />
-              </button>
-              <button
-                type="button"
-                aria-label={isMaximized ? t.restoreTooltip : t.maximizeTooltip}
-                title={isMaximized ? t.restoreTooltip : t.maximizeTooltip}
-                onClick={() => void handleToggleMaximize()}
-                className="win-caption-btn"
-              >
-                <WinMaximizeIcon maximized={isMaximized} />
-              </button>
-              <button
-                type="button"
-                aria-label={t.closeTooltip}
-                title={t.closeTooltip}
-                onClick={handleCloseWindow}
-                className="win-caption-btn win-caption-close"
-              >
-                <WinCloseIcon />
-              </button>
-            </div>
-          </div>
-        </header>
+            <div className="flex items-center">
+              <div className="mr-1.5 flex items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => void triggerSync()}
+                  title={t.refreshTooltip}
+                  aria-label={t.refreshTooltip}
+                  className="glass-btn inline-flex h-7 w-7 items-center justify-center rounded-md"
+                >
+                  <RefreshIcon
+                    size={14}
+                    style={{
+                      transform: refreshing ? "rotate(180deg)" : "rotate(0deg)",
+                      transition: "transform 0.35s ease",
+                    }}
+                  />
+                </button>
+              </div>
 
-        {/* Active Workspace Layout */}
+              <div className="flex items-center" style={{ borderLeft: "1px solid var(--glass-border)" }}>
+                <button
+                  type="button"
+                  aria-label={t.minimizeTooltip}
+                  title={t.minimizeTooltip}
+                  onClick={handleMinimize}
+                  className="win-caption-btn"
+                >
+                  <WinMinimizeIcon />
+                </button>
+                <button
+                  type="button"
+                  aria-label={isMaximized ? t.restoreTooltip : t.maximizeTooltip}
+                  title={isMaximized ? t.restoreTooltip : t.maximizeTooltip}
+                  onClick={() => void handleToggleMaximize()}
+                  className="win-caption-btn"
+                >
+                  <WinMaximizeIcon maximized={isMaximized} />
+                </button>
+                <button
+                  type="button"
+                  aria-label={t.closeTooltip}
+                  title={t.closeTooltip}
+                  onClick={handleCloseWindow}
+                  className="win-caption-btn win-caption-close"
+                >
+                  <WinCloseIcon />
+                </button>
+              </div>
+            </div>
+          </header>
+        </div>
+
+        {/* Active Workspace Layout (never flashes mock data before Tauri bootstrap resolves) */}
         <div className="min-h-0 flex-1 overflow-hidden">
-          {scheme === "A" && (
-            <SchemeA
-              dataset={dataset}
-              agents={activeAgents}
-              selectedAgents={selectedAgents}
-              onToggleAgent={handleToggleAgent}
-              onSelectAllAgents={handleSelectAllAgents}
-              range={range}
-              customRange={customRange}
-              onRangeChange={setRange}
-              onCustomRangeApply={setCustomRange}
-              catalog={catalog}
-              pricingSyncMeta={pricingSyncMeta}
-              dateBounds={dateBounds}
-              t={t}
-              locale={locale}
-              approxUsd={refreshSettings.approxUsdPrefix}
-              onOpenPricing={setPricingModelId}
-              onOpenSettings={() => setSettingsOpen(true)}
-            />
-          )}
-          {scheme === "B" && (
-            <SchemeB
-              dataset={dataset}
-              agents={activeAgents}
-              selectedAgents={selectedAgents}
-              onToggleAgent={handleToggleAgent}
-              onSelectAllAgents={handleSelectAllAgents}
-              range={range}
-              customRange={customRange}
-              onRangeChange={setRange}
-              onCustomRangeApply={setCustomRange}
-              catalog={catalog}
-              pricingSyncMeta={pricingSyncMeta}
-              dateBounds={dateBounds}
-              t={t}
-              locale={locale}
-              approxUsd={refreshSettings.approxUsdPrefix}
-              onOpenPricing={setPricingModelId}
-              onOpenSettings={() => setSettingsOpen(true)}
-            />
-          )}
-          {scheme === "C" && (
-            <SchemeC
-              dataset={dataset}
-              agents={activeAgents}
-              allSessions={liveSnapshot ? liveSnapshot.sessions : SAMPLE_SESSIONS}
-              selectedAgents={selectedAgents}
-              onFocusSingleAgent={handleFocusSingleAgent}
-              onSelectAllAgents={handleSelectAllAgents}
-              projectFilter={projectFilter}
-              onProjectFilterChange={setProjectFilter}
-              range={range}
-              customRange={customRange}
-              onRangeChange={setRange}
-              onCustomRangeApply={setCustomRange}
-              catalog={catalog}
-              pricingSyncMeta={pricingSyncMeta}
-              dateBounds={dateBounds}
-              t={t}
-              locale={locale}
-              approxUsd={refreshSettings.approxUsdPrefix}
-              onOpenPricing={setPricingModelId}
-              onOpenSettings={() => setSettingsOpen(true)}
-            />
+          {!bootstrapReady ? (
+            <div className="canvas-ambient flex h-full items-center justify-center">
+              <div className="text-[13px]" style={{ color: "var(--text-muted)" }}>
+                {t.syncing}
+              </div>
+            </div>
+          ) : (
+            <>
+              {scheme === "A" && (
+                <SchemeA
+                  dataset={dataset}
+                  agents={activeAgents}
+                  selectedAgents={selectedAgents}
+                  onToggleAgent={handleToggleAgent}
+                  onSelectAllAgents={handleSelectAllAgents}
+                  range={range}
+                  customRange={customRange}
+                  onRangeChange={setRange}
+                  onCustomRangeApply={setCustomRange}
+                  catalog={catalog}
+                  pricingSyncMeta={pricingSyncMeta}
+                  dateBounds={dateBounds}
+                  t={t}
+                  locale={locale}
+                  approxUsd={refreshSettings.approxUsdPrefix}
+                  onOpenPricing={setPricingModelId}
+                  onOpenSettings={() => setSettingsOpen(true)}
+                />
+              )}
+              {scheme === "B" && (
+                <SchemeB
+                  dataset={dataset}
+                  agents={activeAgents}
+                  selectedAgents={selectedAgents}
+                  onToggleAgent={handleToggleAgent}
+                  onSelectAllAgents={handleSelectAllAgents}
+                  range={range}
+                  customRange={customRange}
+                  onRangeChange={setRange}
+                  onCustomRangeApply={setCustomRange}
+                  catalog={catalog}
+                  pricingSyncMeta={pricingSyncMeta}
+                  dateBounds={dateBounds}
+                  t={t}
+                  locale={locale}
+                  approxUsd={refreshSettings.approxUsdPrefix}
+                  onOpenPricing={setPricingModelId}
+                  onOpenSettings={() => setSettingsOpen(true)}
+                />
+              )}
+              {scheme === "C" && (
+                <SchemeC
+                  dataset={dataset}
+                  agents={activeAgents}
+                  allSessions={allSessionsForTree}
+                  selectedAgents={selectedAgents}
+                  onFocusSingleAgent={handleFocusSingleAgent}
+                  onSelectAllAgents={handleSelectAllAgents}
+                  projectFilter={projectFilter}
+                  onProjectFilterChange={setProjectFilter}
+                  range={range}
+                  customRange={customRange}
+                  onRangeChange={setRange}
+                  onCustomRangeApply={setCustomRange}
+                  catalog={catalog}
+                  pricingSyncMeta={pricingSyncMeta}
+                  dateBounds={dateBounds}
+                  t={t}
+                  locale={locale}
+                  approxUsd={refreshSettings.approxUsdPrefix}
+                  onOpenPricing={setPricingModelId}
+                  onOpenSettings={() => setSettingsOpen(true)}
+                />
+              )}
+            </>
           )}
         </div>
 
@@ -669,7 +747,7 @@ function StatusboardShell() {
       {/* Pricing Override Glass Drawer */}
       <PricingOverrideDrawer
         modelId={pricingModelId}
-        rateCard={pricingModelId ? catalog[pricingModelId] : undefined}
+        rateCard={resolvedOverrideRateCard}
         t={t}
         onClose={() => setPricingModelId(null)}
         onSave={(id, next) => void handleSavePricing(id, next)}

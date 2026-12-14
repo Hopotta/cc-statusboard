@@ -15,7 +15,10 @@ import type {
   TokenBuckets,
 } from "./types";
 import { parseModelIdentity } from "./modelIdentity";
+import { priceBuckets, sumBuckets } from "./pricingEngine";
 import { getBundledCatalog } from "./pricingSync";
+
+export { priceBuckets, sumBuckets };
 
 export const AGENT_PROFILES: AgentProfile[] = [
   {
@@ -183,32 +186,7 @@ function mulberry32(seed: number) {
   };
 }
 
-export function sumBuckets(b: TokenBuckets): number {
-  return b.input + b.output + b.cacheWrite + b.cacheRead + b.reasoning;
-}
-
-export function priceBuckets(
-  b: TokenBuckets,
-  rate: ModelRateCard | undefined,
-): { costUsd: number; status: PricingStatus } {
-  if (!rate || rate.status === "unpriced") {
-    return { costUsd: 0, status: "unpriced" };
-  }
-  if (rate.status === "explicit_zero") {
-    return { costUsd: 0, status: "explicit_zero" };
-  }
-  // Exact integer pico-USD math (1 USD = 1e12 pico-USD) mirrored in TS BigInt
-  const mult = rate.discountMultiplier ?? 1;
-  const toPicoPerToken = (perM: number) => BigInt(Math.round(perM * mult * 1_000_000));
-  const reasoningRate = rate.reasoningPerM ?? rate.outputPerM;
-  const pico =
-    BigInt(b.input) * toPicoPerToken(rate.inputPerM) +
-    BigInt(b.output) * toPicoPerToken(rate.outputPerM) +
-    BigInt(b.cacheWrite) * toPicoPerToken(rate.cacheWritePerM) +
-    BigInt(b.cacheRead) * toPicoPerToken(rate.cacheReadPerM) +
-    BigInt(b.reasoning) * toPicoPerToken(reasoningRate);
-  return { costUsd: Number(pico) / 1e12, status: rate.status };
-}
+// Pricing helpers are re-exported from `./pricingEngine` for zero duplication.
 
 // Generate 180 days ending at 2026-12-14 (aligned with current session date)
 function buildDailyHistory(): DailyPoint[] {

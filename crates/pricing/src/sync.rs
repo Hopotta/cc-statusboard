@@ -4,6 +4,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use statusboard_domain::{ModelRateCard, PricingStatus};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::time::Duration;
 
 const SYNC_TIMEOUT_SECS: u64 = 8;
@@ -103,10 +104,14 @@ pub fn sync_remote_catalog(catalog: &PricingCatalog) -> PricingSyncResult {
         }
     };
 
-    let bytes = match resp.bytes() {
-        Ok(b) if b.len() <= MAX_FEED_BYTES => b,
-        Ok(b) => {
-            tracing::warn!("pricing feed exceeded {} bytes ({})", MAX_FEED_BYTES, b.len());
+    let mut bytes = Vec::new();
+    let read_res = resp
+        .take((MAX_FEED_BYTES + 1) as u64)
+        .read_to_end(&mut bytes);
+    match read_res {
+        Ok(_) if bytes.len() <= MAX_FEED_BYTES => {}
+        Ok(_) => {
+            tracing::warn!("pricing feed exceeded {} bytes cap", MAX_FEED_BYTES);
             return fallback_result(catalog, &now_iso);
         }
         Err(err) => {

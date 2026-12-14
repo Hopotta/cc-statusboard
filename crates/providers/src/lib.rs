@@ -5,6 +5,7 @@ pub mod claude_code;
 pub mod codex;
 pub mod cursor;
 pub mod deepseek_harness;
+pub mod file_cache;
 pub mod gemini_cli;
 pub mod legacy_archive;
 pub mod opencode;
@@ -12,8 +13,8 @@ pub mod sqlite_snapshot;
 pub mod util;
 
 use statusboard_domain::{
-    AgentConnectionState, AgentId, AgentProfile, CapabilityFlags, DailyModelShare, FilterStats,
-    SessionRecord, TokenBuckets,
+    AgentConnectionState, AgentId, AgentProfile, CapabilityFlags, FilterStats, SessionRecord,
+    TokenBuckets,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -69,23 +70,14 @@ impl ProviderScanOutput {
             filter_stats: FilterStats::default(),
         }
     }
+}
 
-    pub fn daily_model_shares_for(&self, date: &str) -> Vec<DailyModelShare> {
-        self.daily_tokens
-            .get(date)
-            .map(|models| {
-                models
-                    .iter()
-                    .filter(|(_, b)| !b.is_zero())
-                    .map(|(model_id, buckets)| DailyModelShare {
-                        model_id: model_id.clone(),
-                        agent_id: self.profile.id,
-                        tokens: *buckets,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
+/// Clear all in-process file parse caches (called on explicit `rebuild_cache`).
+pub fn clear_file_caches() {
+    claude_code::clear_cache();
+    codex::clear_cache();
+    deepseek_harness::clear_cache();
+    antigravity::clear_cache();
 }
 
 pub trait AgentProvider: Send + Sync {

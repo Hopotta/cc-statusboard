@@ -4,6 +4,28 @@ use statusboard_domain::{AgentId, AgentProfile, FilterStats, TelemetrySnapshot};
 use statusboard_pricing::PricingCatalog;
 use std::collections::BTreeSet;
 
+/// Strip any accidental local filesystem paths (Windows drive paths or Unix `/Users`/`/home` paths)
+/// from diagnostic notes before exporting to disk.
+fn redact_local_paths(note: &str) -> String {
+    note.split_whitespace()
+        .map(|tok| {
+            let b = tok.as_bytes();
+            let looks_win = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
+            let looks_unix = tok.starts_with("/Users/")
+                || tok.starts_with("/home/")
+                || tok.starts_with("~/")
+                || tok.starts_with("%APPDATA%")
+                || tok.starts_with("%LOCALAPPDATA%");
+            if looks_win || looks_unix {
+                "<redacted-path>"
+            } else {
+                tok
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RedactedAgentHealth {
@@ -55,7 +77,7 @@ pub fn build_redacted_diagnostics(
             last_scan_ms: a.last_scan_ms,
             parsed_records: a.parsed_records,
             skipped_records: a.skipped_records,
-            note: a.note.clone(),
+            note: a.note.as_deref().map(redact_local_paths),
         })
         .collect();
 
@@ -71,5 +93,18 @@ pub fn build_redacted_diagnostics(
         filter_stats: snapshot.filter_stats.clone(),
         unpriced_models: unpriced.into_iter().collect(),
         agents,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_windows_and_unix_paths_from_notes() {
+        let out = redact_local_paths("Failed scanning C:\\Users\\Alice\\.claude\\projects and /Users/alice/.codex");
+        assert!(!out.contains("Alice"));
+        assert!(!out.contains("alice"));
+        assert!(out.contains("<redacted-path>"));
     }
 }

@@ -49,6 +49,7 @@ const ZH = {
   localAgents: "本地数据源",
   allAgents: "全部数据源",
   filterAgents: "筛选数据源",
+  agentFilterLabel: "数据源",
   notDetected: "未检出",
   connectedCount: "已连接",
   partialMetadata: "部分元数据",
@@ -173,6 +174,7 @@ const ZH = {
   closeToTray: "隐藏至系统托盘",
   closeQuit: "直接退出应用",
   shortcutsLabel: "快捷键",
+  shortcutRefresh: "刷新数据",
 
   catalogVersionLabel: "模型单价表",
   dailyPricingSyncLabel: "每日自动更新模型单价表",
@@ -204,6 +206,13 @@ const ZH = {
     ui: "界面与视觉微调",
     report: "文档与汇报",
     explore: "代码检索与阅读",
+    explain: "解释与文档说明",
+    git: "Git 版本操作",
+    run: "运行与执行验证",
+    maintain: "环境清理与维护",
+    config: "配置与初始化",
+    continue: "继续推进",
+    other: "其他任务",
   } as Record<string, string>,
 };
 
@@ -253,6 +262,7 @@ const EN: typeof ZH = {
   localAgents: "Data Sources",
   allAgents: "All Sources",
   filterAgents: "Filter Sources",
+  agentFilterLabel: "Sources",
   notDetected: "Not found",
   connectedCount: "connected",
   partialMetadata: "Partial metadata",
@@ -373,6 +383,7 @@ const EN: typeof ZH = {
   closeToTray: "Minimize to system tray",
   closeQuit: "Quit application",
   shortcutsLabel: "Keyboard Shortcuts",
+  shortcutRefresh: "Refresh telemetry",
 
   catalogVersionLabel: "Model Pricing Catalog",
   dailyPricingSyncLabel: "Daily automatic pricing sync",
@@ -404,6 +415,13 @@ const EN: typeof ZH = {
     ui: "UI & Styling",
     report: "Docs & Reports",
     explore: "Code Exploration",
+    explain: "Explain & Docs",
+    git: "Git Operations",
+    run: "Run & Execute",
+    maintain: "Cleanup & Maintenance",
+    config: "Config & Setup",
+    continue: "Continue",
+    other: "Other",
   } as Record<string, string>,
 };
 

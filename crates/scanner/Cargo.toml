@@ -12,14 +12,13 @@ chrono = { workspace = true }
 notify = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 statusboard-domain = { workspace = true }
 statusboard-pricing = { workspace = true }
 statusboard-providers = { workspace = true }
-statusboard-storage = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 tempfile = { workspace = true }

@@ -7,10 +7,29 @@ use statusboard_domain::{
 use statusboard_providers::{all_providers, ProviderScanOutput};
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::OnceLock;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
+
+/// Clear all in-process provider file parse caches (used on explicit `rebuild_cache`).
+pub fn clear_scan_caches() {
+    statusboard_providers::clear_file_caches();
+}
+
+/// Shared bounded 4-thread pool reused across scans so periodic ticks don't spawn/tear down OS threads.
+fn scan_thread_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .thread_name(|i| format!("sb-scan-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ScanOptions {
@@ -25,13 +44,6 @@ pub fn scan_all_providers(
 ) -> Option<TelemetrySnapshot> {
     let started = Instant::now();
     let providers = all_providers();
-
-    // Run on a bounded pool of at most 4 workers so background scanning stays light on CPU/IO
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .thread_name(|i| format!("sb-scan-{i}"))
-        .build()
-        .ok();
 
     let run_scan = || -> Vec<ProviderScanOutput> {
         providers
@@ -64,7 +76,7 @@ pub fn scan_all_providers(
             .collect()
     };
 
-    let mut outputs = match pool {
+    let mut outputs = match scan_thread_pool() {
         Some(p) => p.install(run_scan),
         None => run_scan(),
     };
@@ -94,18 +106,68 @@ pub fn merge_provider_outputs(
         BTreeMap::new();
     let mut filter_stats = FilterStats::default();
 
-    for out in &outputs {
-        agents.push(out.profile.clone());
-        sessions.extend(out.sessions.iter().cloned());
-        hourly_tasks_by_agent.insert(out.profile.id, out.hourly_tasks);
-        prompt_category_counts_by_agent.insert(out.profile.id, out.prompt_categories.clone());
+    struct DailyAcc {
+        by_agent: BTreeMap<AgentId, TokenBuckets>,
+        tasks_by_agent: BTreeMap<AgentId, u64>,
+        active_sec_by_agent: BTreeMap<AgentId, u64>,
+        model_shares: Vec<DailyModelShare>,
+    }
+
+    let mut daily_acc: BTreeMap<String, DailyAcc> = BTreeMap::new();
+
+    for out in outputs {
+        let aid = out.profile.id;
+        agents.push(out.profile);
+        sessions.extend(out.sessions);
+        hourly_tasks_by_agent.insert(aid, out.hourly_tasks);
+        prompt_category_counts_by_agent.insert(aid, out.prompt_categories);
         filter_stats.add_assign(&out.filter_stats);
 
-        for d in out.daily_tokens.keys() {
-            all_dates.insert(d.clone());
+        for (date, models) in out.daily_tokens {
+            all_dates.insert(date.clone());
+            let entry = daily_acc.entry(date).or_insert_with(|| DailyAcc {
+                by_agent: BTreeMap::new(),
+                tasks_by_agent: BTreeMap::new(),
+                active_sec_by_agent: BTreeMap::new(),
+                model_shares: Vec::new(),
+            });
+            let mut sum = TokenBuckets::default();
+            for (model_id, b) in models {
+                if !b.is_zero() {
+                    sum.add_assign(&b);
+                    entry.model_shares.push(DailyModelShare {
+                        model_id,
+                        agent_id: aid,
+                        tokens: b,
+                    });
+                }
+            }
+            if !sum.is_zero() {
+                entry.by_agent.insert(aid, sum);
+            }
         }
-        for d in out.daily_tasks.keys() {
-            all_dates.insert(d.clone());
+        for (date, t) in out.daily_tasks {
+            all_dates.insert(date.clone());
+            if t > 0 {
+                let entry = daily_acc.entry(date).or_insert_with(|| DailyAcc {
+                    by_agent: BTreeMap::new(),
+                    tasks_by_agent: BTreeMap::new(),
+                    active_sec_by_agent: BTreeMap::new(),
+                    model_shares: Vec::new(),
+                });
+                entry.tasks_by_agent.insert(aid, t);
+            }
+        }
+        for (date, sec) in out.daily_active_secs {
+            if sec > 0 {
+                let entry = daily_acc.entry(date).or_insert_with(|| DailyAcc {
+                    by_agent: BTreeMap::new(),
+                    tasks_by_agent: BTreeMap::new(),
+                    active_sec_by_agent: BTreeMap::new(),
+                    model_shares: Vec::new(),
+                });
+                entry.active_sec_by_agent.insert(aid, sec);
+            }
         }
     }
 
@@ -113,47 +175,18 @@ pub fn merge_provider_outputs(
 
     let mut daily_series: Vec<DailyPoint> = Vec::with_capacity(all_dates.len());
     for date in &all_dates {
-        let mut by_agent: BTreeMap<AgentId, TokenBuckets> = BTreeMap::new();
-        let mut tasks_by_agent: BTreeMap<AgentId, u64> = BTreeMap::new();
-        let mut active_sec_by_agent: BTreeMap<AgentId, u64> = BTreeMap::new();
-        let mut model_shares: Vec<DailyModelShare> = Vec::new();
-
-        for out in &outputs {
-            let aid = out.profile.id;
-            if let Some(models) = out.daily_tokens.get(date) {
-                let mut sum = TokenBuckets::default();
-                for (model_id, b) in models {
-                    if !b.is_zero() {
-                        sum.add_assign(b);
-                        model_shares.push(DailyModelShare {
-                            model_id: model_id.clone(),
-                            agent_id: aid,
-                            tokens: *b,
-                        });
-                    }
-                }
-                if !sum.is_zero() {
-                    by_agent.insert(aid, sum);
-                }
-            }
-            if let Some(&t) = out.daily_tasks.get(date) {
-                if t > 0 {
-                    tasks_by_agent.insert(aid, t);
-                }
-            }
-            if let Some(&sec) = out.daily_active_secs.get(date) {
-                if sec > 0 {
-                    active_sec_by_agent.insert(aid, sec);
-                }
-            }
-        }
-
+        let acc = daily_acc.remove(date).unwrap_or_else(|| DailyAcc {
+            by_agent: BTreeMap::new(),
+            tasks_by_agent: BTreeMap::new(),
+            active_sec_by_agent: BTreeMap::new(),
+            model_shares: Vec::new(),
+        });
         daily_series.push(DailyPoint {
             date: date.clone(),
-            by_agent,
-            tasks_by_agent,
-            active_sec_by_agent,
-            model_shares,
+            by_agent: acc.by_agent,
+            tasks_by_agent: acc.tasks_by_agent,
+            active_sec_by_agent: acc.active_sec_by_agent,
+            model_shares: acc.model_shares,
         });
     }
 

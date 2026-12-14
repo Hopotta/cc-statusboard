@@ -17,9 +17,13 @@ pub enum SnapshotError {
 /// Zero-lock SQLite WAL snapshot handle.
 /// Copies `<db>` and optional `<db>-wal` into an isolated temp directory (omitting `-shm`),
 /// so running agents (Cursor, OpenCode, Antigravity) are NEVER write-locked or disturbed.
+///
+/// INVARIANT: `conn` MUST be declared BEFORE `_temp_dir`. Rust drops struct fields in
+/// declaration order; on Windows, `TempDir::drop` fails silently if the SQLite file handle
+/// inside `conn` is still open.
 pub struct SqliteSnapshot {
-    _temp_dir: TempDir,
     conn: Connection,
+    _temp_dir: TempDir,
 }
 
 impl SqliteSnapshot {
@@ -55,12 +59,58 @@ impl SqliteSnapshot {
         let conn = Connection::open_with_flags(&dest_db, flags)?;
         let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
         Ok(Self {
-            _temp_dir: temp_dir,
             conn,
+            _temp_dir: temp_dir,
         })
     }
 
     pub fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    #[cfg(test)]
+    pub(crate) fn temp_dir_path(&self) -> &Path {
+        self._temp_dir.path()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_snapshot_releases_sqlite_handles_and_cleans_temp_dir() {
+        let src_dir = TempDir::new().unwrap();
+        let db_path = src_dir.path().join("live_wal.db");
+
+        // Keep an active WAL writer open while taking a snapshot to simulate a running IDE/agent.
+        let writer = Connection::open(&db_path).unwrap();
+        writer
+            .pragma_update(None, "journal_mode", "WAL")
+            .unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO kv VALUES ('a', '1');",
+            )
+            .unwrap();
+
+        let snap = SqliteSnapshot::open(&db_path).unwrap();
+        let leaked_candidate = snap.temp_dir_path().to_path_buf();
+        assert!(leaked_candidate.exists());
+
+        let count: i64 = snap
+            .conn()
+            .query_row("SELECT COUNT(*) FROM kv", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+
+        drop(snap);
+        assert!(
+            !leaked_candidate.exists(),
+            "SqliteSnapshot temp directory leaked after drop: {}",
+            leaked_candidate.display()
+        );
+        drop(writer);
     }
 }

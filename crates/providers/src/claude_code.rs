@@ -1,6 +1,8 @@
+use crate::file_cache::FileParseCache;
 use crate::util::{
-    accumulate_task_metrics, dominant_category, dominant_model, json_u64, parse_iso_utc,
-    top_tools_from_map, trim_timeline, utc_day_string,
+    accumulate_task_metrics, dominant_category, dominant_model, extract_utc_day,
+    for_each_jsonl_line, has_injected_prefix, json_u64, parse_iso_utc, top_tools_from_map,
+    trim_timeline,
 };
 use crate::{AgentProvider, ProviderScanOutput};
 use chrono::{DateTime, Utc};
@@ -12,17 +14,20 @@ use statusboard_domain::{
 };
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 use walkdir::WalkDir;
 
-const INJECTED_PREFIXES: &[&str] = &[
-    "<command-",
-    "<local-command-",
-    "[Request interrupted",
-    "<task-notification",
-];
+fn claude_cache() -> &'static FileParseCache<FileScan> {
+    static CACHE: OnceLock<FileParseCache<FileScan>> = OnceLock::new();
+    CACHE.get_or_init(FileParseCache::new)
+}
+
+pub fn clear_cache() {
+    claude_cache().clear();
+}
 
 pub struct ClaudeCodeProvider;
 
@@ -59,7 +64,7 @@ impl AgentProvider for ClaudeCodeProvider {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct FileScan {
     path: PathBuf,
     is_subagent: bool,
@@ -101,11 +106,6 @@ fn user_plain_text(entry: &Value) -> String {
     }
 }
 
-fn has_injected_prefix(text: &str) -> bool {
-    let trimmed = text.trim_start();
-    INJECTED_PREFIXES.iter().any(|p| trimmed.starts_with(p))
-}
-
 fn scan_one_file(path: &Path) -> FileScan {
     let mut scan = FileScan {
         path: path.to_path_buf(),
@@ -119,25 +119,7 @@ fn scan_one_file(path: &Path) -> FileScan {
     let reader = BufReader::with_capacity(64 * 1024, file);
     let mut seen_ids: HashSet<String> = HashSet::new();
 
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
-            scan.skipped_lines += 1;
-            continue;
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_str::<Value>(trimmed) else {
-            scan.skipped_lines += 1;
-            continue;
-        };
-        if !entry.is_object() {
-            scan.skipped_lines += 1;
-            continue;
-        }
-        scan.parsed_lines += 1;
-
+    let (parsed_lines, skipped_lines) = for_each_jsonl_line(reader, |entry| {
         let ts_str = entry.get("timestamp").and_then(Value::as_str);
         if let Some(ts) = ts_str {
             if scan.first_ts.is_none() {
@@ -163,7 +145,7 @@ fn scan_one_file(path: &Path) -> FileScan {
                 scan.filter_stats.user_entries += 1;
                 if has_tool_result {
                     scan.filter_stats.tool_result += 1;
-                    continue;
+                    return;
                 }
                 if let Some(ts) = ts_str {
                     if !scan.is_subagent {
@@ -176,11 +158,11 @@ fn scan_one_file(path: &Path) -> FileScan {
                 }
                 if is_meta {
                     scan.filter_stats.is_meta += 1;
-                    continue;
+                    return;
                 }
                 if is_injected {
                     scan.filter_stats.injected += 1;
-                    continue;
+                    return;
                 }
 
                 scan.filter_stats.tasks += 1;
@@ -194,7 +176,7 @@ fn scan_one_file(path: &Path) -> FileScan {
             }
             Some("assistant") => {
                 let Some(msg) = entry.get("message") else {
-                    continue;
+                    return;
                 };
                 if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
                     let mut tool_names = Vec::new();
@@ -227,10 +209,10 @@ fn scan_one_file(path: &Path) -> FileScan {
                     }
                 }
 
-                let Some(u) = msg.get("usage") else { continue };
+                let Some(u) = msg.get("usage") else { return };
                 if let Some(mid) = msg.get("id").and_then(Value::as_str) {
                     if !mid.is_empty() && !seen_ids.insert(mid.to_string()) {
-                        continue;
+                        return;
                     }
                 }
 
@@ -242,7 +224,7 @@ fn scan_one_file(path: &Path) -> FileScan {
                     reasoning: 0,
                 };
                 if buckets.is_zero() {
-                    continue;
+                    return;
                 }
 
                 let model = msg
@@ -257,11 +239,7 @@ fn scan_one_file(path: &Path) -> FileScan {
                     .or_default()
                     .add_assign(&buckets);
 
-                if let Some(day) = ts_str
-                    .and_then(parse_iso_utc)
-                    .map(|dt| utc_day_string(&dt))
-                    .or_else(|| ts_str.filter(|s| s.len() >= 10).map(|s| s[..10].to_string()))
-                {
+                if let Some(day) = ts_str.and_then(extract_utc_day) {
                     scan.usage_daily
                         .entry(day)
                         .or_default()
@@ -272,8 +250,11 @@ fn scan_one_file(path: &Path) -> FileScan {
             }
             _ => {}
         }
-    }
+    });
 
+    scan.parsed_lines = parsed_lines;
+    scan.skipped_lines = skipped_lines;
+    scan.task_dts.sort();
     scan
 }
 
@@ -312,7 +293,11 @@ pub fn scan_claude_root(root: &Path, capabilities: CapabilityFlags) -> ProviderS
         return out;
     }
 
-    let scans: Vec<FileScan> = files.iter().map(|p| scan_one_file(p)).collect();
+    let cache = claude_cache();
+    let scans: Vec<FileScan> = files
+        .iter()
+        .map(|p| cache.get_or_parse(p, scan_one_file))
+        .collect();
 
     // Group main + subagent files by session UUID
     let mut session_groups: BTreeMap<String, Vec<&FileScan>> = BTreeMap::new();
@@ -501,5 +486,24 @@ mod tests {
         assert_eq!(out.filter_stats.is_meta, 1);
         assert_eq!(out.filter_stats.injected, 1);
         assert_eq!(out.filter_stats.tasks, 2);
+    }
+
+    #[test]
+    fn survives_multibyte_utf8_timestamp_and_sorts_out_of_order_tasks() {
+        let dir = TempDir::new().unwrap();
+        let slug = dir.path().join("proj-edge");
+        std::fs::create_dir_all(&slug).unwrap();
+        let mut f = File::create(slug.join("sess-edge.jsonl")).unwrap();
+        // Multi-byte UTF-8 timestamp whose byte index 10 splits a char boundary — must NOT panic!
+        writeln!(f, r#"{{"type":"assistant","timestamp":"中文时间戳异常格式","message":{{"id":"m1","model":"claude-sonnet-4-5","usage":{{"input_tokens":50,"output_tokens":20}}}}}}"#).unwrap();
+        // Out-of-order user tasks (10:10 before 10:00) -> active_seconds must still be 600s
+        writeln!(f, r#"{{"type":"user","timestamp":"2026-10-02T10:10:00Z","cwd":"D:\\edge","message":{{"role":"user","content":"second"}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"user","timestamp":"2026-10-02T10:00:00Z","cwd":"D:\\edge","message":{{"role":"user","content":"first"}}}}"#).unwrap();
+
+        let out = scan_claude_root(dir.path(), ClaudeCodeProvider.capabilities());
+        assert_eq!(out.sessions.len(), 1);
+        assert_eq!(out.sessions[0].tasks, 2);
+        assert_eq!(out.sessions[0].active_seconds, 600);
+        assert_eq!(out.daily_active_secs.get("2026-10-02").copied(), Some(600));
     }
 }

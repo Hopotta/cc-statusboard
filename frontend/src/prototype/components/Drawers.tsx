@@ -66,6 +66,11 @@ export function PricingOverrideDrawer({
       outputPerM: explicitZero ? 0 : Math.max(0, Number(outputPerM) || 0),
       cacheReadPerM: explicitZero ? 0 : Math.max(0, Number(cacheReadPerM) || 0),
       cacheWritePerM: explicitZero ? 0 : Math.max(0, Number(cacheWritePerM) || 0),
+      reasoningPerM: explicitZero ? 0 : rateCard?.reasoningPerM,
+      cacheWrite1hPerM: explicitZero ? 0 : rateCard?.cacheWrite1hPerM,
+      longContextThreshold: rateCard?.longContextThreshold,
+      longContextInputMultiplier: rateCard?.longContextInputMultiplier,
+      longContextOutputMultiplier: rateCard?.longContextOutputMultiplier,
       discountMultiplier: Math.max(0.01, Number(discount) || 1),
       status: explicitZero ? "explicit_zero" : "user_override",
       effectiveFrom: t.sourceUserOverride,
@@ -79,6 +84,7 @@ export function PricingOverrideDrawer({
       open={Boolean(modelId)}
       title={t.pricingOverrideTitle}
       subtitle={modelId ? `${modelId} · ${t.pricingOverrideSub}` : undefined}
+      closeLabel={t.close}
       onClose={onClose}
     >
       <form onSubmit={handleSubmit} className="space-y-4 text-[13px]">
@@ -119,7 +125,7 @@ export function PricingOverrideDrawer({
                 disabled={explicitZero}
                 value={val}
                 onChange={(e) => setter(e.target.value)}
-                className="tnum w-full rounded-md px-3 py-1.5 text-[13px] outline-none disabled:opacity-45"
+                className="tnum w-full rounded-md px-3 py-1.5 text-[13px] disabled:opacity-45"
                 style={{
                   backgroundColor: "var(--bg-surface)",
                   border: "1px solid var(--border-strong)",
@@ -142,7 +148,7 @@ export function PricingOverrideDrawer({
             disabled={explicitZero}
             value={discount}
             onChange={(e) => setDiscount(e.target.value)}
-            className="tnum w-36 rounded-md px-3 py-1.5 text-[13px] outline-none disabled:opacity-45"
+            className="tnum w-36 rounded-md px-3 py-1.5 text-[13px] disabled:opacity-45"
             style={{
               backgroundColor: "var(--bg-surface)",
               border: "1px solid var(--border-strong)",

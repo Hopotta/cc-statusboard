@@ -97,5 +97,21 @@ mod tests {
         assert_eq!(id2.base_model, "gemini-3-pro-preview");
         assert_eq!(id2.family_fallback.as_deref(), Some("gemini-3-pro"));
         assert_eq!(id2.thinking_effort.as_deref(), Some("high"));
+
+        // Cross-language golden cases mirrored in frontend/scripts/dataset-engine.test.mjs
+        let golden = [
+            ("openrouter/gpt-6-sol-2026-09-01-high", "gpt-6-sol-2026-09-01", Some("high"), Some("gpt-6-sol")),
+            ("z-ai/glm-5-thinking", "glm-5", Some("thinking"), None),
+            ("x-ai/grok-4.7:ultra", "grok-4.7", Some("ultra"), None),
+            ("qwen/qwen3-coder-local_med", "qwen3-coder-local", Some("med"), None),
+            ("moonshotai/kimi-k2-preview-minimal", "kimi-k2-preview", Some("minimal"), Some("kimi-k2")),
+            ("meta-llama/llama-4-maverick@20260401", "llama-4-maverick@20260401", None, Some("llama-4-maverick")),
+        ];
+        for (raw, base, effort, fb) in golden {
+            let parsed = parse_model_identity(raw);
+            assert_eq!(parsed.base_model, base, "base mismatch for {raw}");
+            assert_eq!(parsed.thinking_effort.as_deref(), effort, "effort mismatch for {raw}");
+            assert_eq!(parsed.family_fallback.as_deref(), fb, "fallback mismatch for {raw}");
+        }
     }
 }

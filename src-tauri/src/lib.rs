@@ -7,10 +7,12 @@ use serde::Serialize;
 use statusboard_domain::{AppSettings, CloseBehavior, ModelRateCard, TelemetrySnapshot};
 use statusboard_pricing::{sync_remote_catalog, PricingCatalog, PricingSyncMeta};
 use statusboard_scanner::{
-    build_redacted_diagnostics, scan_all_providers, ScanOptions, SchedulerHandle, SchedulerTrigger,
+    build_redacted_diagnostics, clear_scan_caches, scan_all_providers, ScanOptions,
+    SchedulerHandle, SchedulerTrigger,
 };
 use statusboard_storage::{AppPaths, ConfigStore, SnapshotStore, StoredPricingCache};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -21,6 +23,7 @@ use win_shell::{apply_rounded_window_shell, WindowFrameMode};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const EVENT_SNAPSHOT_UPDATED: &str = "statusboard:snapshot-updated";
+const EVENT_WINDOW_STATE: &str = "statusboard:window-state";
 
 struct AppState {
     paths: AppPaths,
@@ -29,10 +32,14 @@ struct AppState {
     settings: Arc<Mutex<AppSettings>>,
     catalog: Arc<Mutex<PricingCatalog>>,
     pricing_meta: Arc<Mutex<PricingSyncMeta>>,
-    latest_snapshot: Arc<Mutex<Option<TelemetrySnapshot>>>,
+    latest_snapshot: Arc<Mutex<Option<Arc<TelemetrySnapshot>>>>,
     active_scan_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    scan_seq: Arc<AtomicU64>,
     scheduler: Arc<Mutex<Option<SchedulerHandle>>>,
     frame_mode: Arc<Mutex<WindowFrameMode>>,
+    last_maximized: Arc<AtomicBool>,
+    last_minimized: Arc<AtomicBool>,
+    window_shown: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -43,7 +50,20 @@ struct BootstrapPayload {
     settings: AppSettings,
     catalog: BTreeMap<String, ModelRateCard>,
     pricing_sync_meta: PricingSyncMeta,
-    snapshot: Option<TelemetrySnapshot>,
+    snapshot: Option<Arc<TelemetrySnapshot>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RefreshAck {
+    generated_at: String,
+    scan_duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowStateEvent {
+    is_maximized: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -85,7 +105,36 @@ fn init_logging(paths: &AppPaths) -> Option<tracing_appender::non_blocking::Work
     Some(guard)
 }
 
-fn update_tray_summary(app: &AppHandle, snapshot: &TelemetrySnapshot, catalog: &PricingCatalog) {
+fn is_zh_locale(locale: &str) -> bool {
+    locale.to_ascii_lowercase().starts_with("zh")
+}
+
+fn build_tray_menu(app: &AppHandle, locale: &str) -> tauri::Result<Menu<tauri::Wry>> {
+    let (open_lbl, refresh_lbl, quit_lbl) = if is_zh_locale(locale) {
+        ("打开 Statusboard", "立即刷新统计", "退出")
+    } else {
+        ("Open Statusboard", "Refresh Telemetry", "Quit")
+    };
+    let open_item = MenuItem::with_id(app, "open", open_lbl, true, None::<&str>)?;
+    let refresh_item = MenuItem::with_id(app, "refresh", refresh_lbl, true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", quit_lbl, true, None::<&str>)?;
+    Menu::with_items(app, &[&open_item, &refresh_item, &quit_item])
+}
+
+fn update_tray_locale(app: &AppHandle, locale: &str) {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        if let Ok(menu) = build_tray_menu(app, locale) {
+            let _ = tray.set_menu(Some(menu));
+        }
+    }
+}
+
+fn update_tray_summary(
+    app: &AppHandle,
+    snapshot: &TelemetrySnapshot,
+    catalog: &PricingCatalog,
+    locale: &str,
+) {
     let today = Utc::now().format("%Y-%m-%d").to_string();
     let mut today_tokens: u64 = 0;
     let mut today_usd: f64 = 0.0;
@@ -103,13 +152,30 @@ fn update_tray_summary(app: &AppHandle, snapshot: &TelemetrySnapshot, catalog: &
     } else {
         today_tokens.to_string()
     };
-    let tooltip = format!("Statusboard · Today: {formatted_tokens} tok (~${today_usd:.2})");
+    let tooltip = if is_zh_locale(locale) {
+        format!("Statusboard · 今日：{formatted_tokens} 令牌（~${today_usd:.2}）")
+    } else {
+        format!("Statusboard · Today: {formatted_tokens} tok (~${today_usd:.2})")
+    };
     if let Some(tray) = app.tray_by_id("main-tray") {
         let _ = tray.set_tooltip(Some(&tooltip));
     }
 }
 
-fn run_scan_and_broadcast(app: &AppHandle, state: &AppState) -> Option<TelemetrySnapshot> {
+fn refresh_tray_from_state(app: &AppHandle, state: &AppState) {
+    let locale = state
+        .settings
+        .lock()
+        .map(|s| s.locale.clone())
+        .unwrap_or_else(|_| "zh".into());
+    let snap = state.latest_snapshot.lock().ok().and_then(|s| s.clone());
+    if let (Some(snap), Ok(cat)) = (snap, state.catalog.lock()) {
+        update_tray_summary(app, &snap, &cat, &locale);
+    }
+}
+
+fn run_scan_and_broadcast(app: &AppHandle, state: &AppState) -> Option<RefreshAck> {
+    let seq = state.scan_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let cancel = CancellationToken::new();
     {
         let mut guard = state.active_scan_cancel.lock().ok()?;
@@ -118,30 +184,42 @@ fn run_scan_and_broadcast(app: &AppHandle, state: &AppState) -> Option<Telemetry
         }
     }
 
-    let options = ScanOptions {
-        custom_paths: state
-            .settings
-            .lock()
-            .map(|s| s.custom_paths.clone())
-            .unwrap_or_default(),
-    };
+    let (custom_paths, locale) = state
+        .settings
+        .lock()
+        .map(|s| (s.custom_paths.clone(), s.locale.clone()))
+        .unwrap_or_else(|_| (BTreeMap::new(), "zh".into()));
+    let options = ScanOptions { custom_paths };
 
     let snapshot = scan_all_providers(&options, Some(&cancel))?;
+
+    // Guard against stale/cancelled scans overwriting fresher snapshots
+    if cancel.is_cancelled() || state.scan_seq.load(Ordering::SeqCst) != seq {
+        tracing::debug!(seq, "discarding superseded telemetry scan");
+        return None;
+    }
+
+    let ack = RefreshAck {
+        generated_at: snapshot.generated_at.clone(),
+        scan_duration_ms: snapshot.scan_duration_ms,
+    };
+    let shared = Arc::new(snapshot);
+
     if let Ok(mut latest) = state.latest_snapshot.lock() {
-        *latest = Some(snapshot.clone());
+        *latest = Some(Arc::clone(&shared));
     }
     if let Ok(store_guard) = state.snapshot_store.lock() {
         if let Some(store) = store_guard.as_ref() {
-            if let Err(err) = store.save_latest_snapshot(&snapshot) {
+            if let Err(err) = store.save_latest_snapshot(&shared) {
                 tracing::warn!("failed saving snapshot cache: {err}");
             }
         }
     }
     if let Ok(cat) = state.catalog.lock() {
-        update_tray_summary(app, &snapshot, &cat);
+        update_tray_summary(app, &shared, &cat, &locale);
     }
-    let _ = app.emit(EVENT_SNAPSHOT_UPDATED, &snapshot);
-    Some(snapshot)
+    let _ = app.emit(EVENT_SNAPSHOT_UPDATED, shared.as_ref());
+    Some(ack)
 }
 
 #[tauri::command]
@@ -193,7 +271,16 @@ fn get_bootstrap_state(app: AppHandle, state: State<'_, AppState>) -> BootstrapP
 }
 
 #[tauri::command]
-async fn trigger_refresh(app: AppHandle) -> Result<Option<TelemetrySnapshot>, String> {
+fn window_ready(window: WebviewWindow, state: State<'_, AppState>) -> Result<(), String> {
+    if !state.window_shown.swap(true, Ordering::SeqCst) {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn trigger_refresh(app: AppHandle) -> Result<Option<RefreshAck>, String> {
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_clone.state::<AppState>();
@@ -213,6 +300,13 @@ fn save_settings(
         .config_store
         .save_settings(&settings)
         .map_err(|e| e.to_string())?;
+
+    let (prev_autostart, prev_locale) = state
+        .settings
+        .lock()
+        .map(|s| (s.autostart, s.locale.clone()))
+        .unwrap_or((false, "zh".into()));
+
     if let Ok(mut guard) = state.settings.lock() {
         *guard = settings.clone();
     }
@@ -221,31 +315,42 @@ fn save_settings(
             handle.update_settings(settings.clone());
         }
     }
-    // Apply OS autostart preference (best-effort)
-    let autostart = app.autolaunch();
-    if settings.autostart {
-        let _ = autostart.enable();
-    } else {
-        let _ = autostart.disable();
+    // Only touch OS autostart registry when the toggle actually changed
+    if settings.autostart != prev_autostart {
+        let autostart = app.autolaunch();
+        if settings.autostart {
+            let _ = autostart.enable();
+        } else {
+            let _ = autostart.disable();
+        }
+    }
+    if settings.locale != prev_locale {
+        update_tray_locale(&app, &settings.locale);
+        refresh_tray_from_state(&app, &state);
     }
     Ok(settings)
 }
 
 #[tauri::command]
 fn save_pricing_override(
+    app: AppHandle,
     state: State<'_, AppState>,
     card: ModelRateCard,
 ) -> Result<BTreeMap<String, ModelRateCard>, String> {
-    let mut catalog = state
-        .catalog
-        .lock()
-        .map_err(|_| "catalog lock poisoned".to_string())?;
-    catalog.upsert_user_override(card);
-    state
-        .config_store
-        .save_pricing_overrides(catalog.user_overrides())
-        .map_err(|e| e.to_string())?;
-    Ok(catalog.merged_map())
+    let merged = {
+        let mut catalog = state
+            .catalog
+            .lock()
+            .map_err(|_| "catalog lock poisoned".to_string())?;
+        catalog.upsert_user_override(card);
+        state
+            .config_store
+            .save_pricing_overrides(catalog.user_overrides())
+            .map_err(|e| e.to_string())?;
+        catalog.merged_map()
+    };
+    refresh_tray_from_state(&app, &state);
+    Ok(merged)
 }
 
 #[tauri::command]
@@ -260,26 +365,41 @@ async fn sync_remote_pricing(app: AppHandle) -> Result<PricingSyncResponse, Stri
             .map_err(|_| "catalog lock poisoned".to_string())?;
         let res = sync_remote_catalog(&snapshot_catalog);
 
-        let mut catalog = state
-            .catalog
-            .lock()
-            .map_err(|_| "catalog lock poisoned".to_string())?;
-        if !res.offline_fallback && !res.remote_rates.is_empty() {
-            catalog.set_remote_rates(res.remote_rates.clone(), res.meta.last_synced_at.clone());
-            let _ = state
-                .config_store
-                .save_remote_pricing_cache(&StoredPricingCache {
-                    meta: res.meta.clone(),
-                    remote_rates: res.remote_rates.clone(),
-                });
-        }
-        if let Ok(mut meta_guard) = state.pricing_meta.lock() {
-            *meta_guard = res.meta.clone();
+        let (merged, effective_meta) = {
+            let mut catalog = state
+                .catalog
+                .lock()
+                .map_err(|_| "catalog lock poisoned".to_string())?;
+            if !res.offline_fallback && !res.remote_rates.is_empty() {
+                catalog.set_remote_rates(res.remote_rates.clone(), res.meta.last_synced_at.clone());
+                let _ = state
+                    .config_store
+                    .save_remote_pricing_cache(&StoredPricingCache {
+                        meta: res.meta.clone(),
+                        remote_rates: res.remote_rates.clone(),
+                    });
+                if let Ok(mut meta_guard) = state.pricing_meta.lock() {
+                    *meta_guard = res.meta.clone();
+                }
+                (catalog.merged_map(), res.meta)
+            } else {
+                // Offline fallback: preserve any existing valid cached remote metadata instead of clobbering it
+                let existing = state
+                    .pricing_meta
+                    .lock()
+                    .map(|m| m.clone())
+                    .unwrap_or(res.meta);
+                (catalog.merged_map(), existing)
+            }
+        };
+
+        if !res.offline_fallback {
+            refresh_tray_from_state(&app_clone, &state);
         }
 
         Ok(PricingSyncResponse {
-            catalog: catalog.merged_map(),
-            meta: res.meta,
+            catalog: merged,
+            meta: effective_meta,
             offline_fallback: res.offline_fallback,
         })
     })
@@ -288,10 +408,11 @@ async fn sync_remote_pricing(app: AppHandle) -> Result<PricingSyncResponse, Stri
 }
 
 #[tauri::command]
-async fn rebuild_cache(app: AppHandle) -> Result<Option<TelemetrySnapshot>, String> {
+async fn rebuild_cache(app: AppHandle) -> Result<Option<RefreshAck>, String> {
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_clone.state::<AppState>();
+        clear_scan_caches();
         if let Ok(store_guard) = state.snapshot_store.lock() {
             if let Some(store) = store_guard.as_ref() {
                 let _ = store.clear_cache();
@@ -330,18 +451,26 @@ fn export_diagnostics(state: State<'_, AppState>) -> Result<DiagnosticsExportRes
 }
 
 #[tauri::command]
-fn window_minimize(window: WebviewWindow) -> Result<(), String> {
+fn window_minimize(window: WebviewWindow, state: State<'_, AppState>) -> Result<(), String> {
+    state.last_minimized.store(true, Ordering::Relaxed);
+    if let Ok(sched) = state.scheduler.lock() {
+        if let Some(handle) = sched.as_ref() {
+            handle.set_minimized(true);
+        }
+    }
     window.minimize().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn window_toggle_maximize(window: WebviewWindow) -> Result<bool, String> {
+fn window_toggle_maximize(window: WebviewWindow, state: State<'_, AppState>) -> Result<bool, String> {
     let is_max = window.is_maximized().unwrap_or(false);
     if is_max {
         window.unmaximize().map_err(|e| e.to_string())?;
+        state.last_maximized.store(false, Ordering::Relaxed);
         Ok(false)
     } else {
         window.maximize().map_err(|e| e.to_string())?;
+        state.last_maximized.store(true, Ordering::Relaxed);
         Ok(true)
     }
 }
@@ -359,6 +488,7 @@ fn window_close(
         .unwrap_or(CloseBehavior::Tray);
     match close_behavior {
         CloseBehavior::Tray => {
+            state.last_minimized.store(true, Ordering::Relaxed);
             if let Ok(sched) = state.scheduler.lock() {
                 if let Some(handle) = sched.as_ref() {
                     handle.set_minimized(true);
@@ -383,30 +513,36 @@ fn window_is_maximized(window: WebviewWindow) -> bool {
     window.is_maximized().unwrap_or(false)
 }
 
-fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
-    let open_item = MenuItem::with_id(app, "open", "Open Statusboard", true, None::<&str>)?;
-    let refresh_item = MenuItem::with_id(app, "refresh", "Refresh Telemetry", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open_item, &refresh_item, &quit_item])?;
+fn reveal_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let st = app.state::<AppState>();
+        st.window_shown.store(true, Ordering::SeqCst);
+        st.last_minimized.store(false, Ordering::Relaxed);
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+        if let Ok(sched) = st.scheduler.lock() {
+            if let Some(h) = sched.as_ref() {
+                h.set_minimized(false);
+            }
+        };
+    }
+}
+
+fn setup_tray(app: &AppHandle, locale: &str) -> tauri::Result<()> {
+    let menu = build_tray_menu(app, locale)?;
+    let initial_tooltip = if is_zh_locale(locale) {
+        "Statusboard · 本地 Coding Agent 用量监控"
+    } else {
+        "Statusboard · Local Coding Agent Telemetry"
+    };
 
     let mut builder = TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
-        .tooltip("Statusboard · Local Coding Agent Telemetry")
+        .tooltip(initial_tooltip)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "open" => {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.unminimize();
-                    let _ = win.set_focus();
-                    let st = app.state::<AppState>();
-                    if let Ok(sched) = st.scheduler.lock() {
-                        if let Some(h) = sched.as_ref() {
-                            h.set_minimized(false);
-                        }
-                    };
-                }
-            }
+            "open" => reveal_main_window(app),
             "refresh" => {
                 let app_clone = app.clone();
                 tauri::async_runtime::spawn_blocking(move || {
@@ -432,18 +568,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 ..
             } = event
             {
-                let app = tray.app_handle();
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.unminimize();
-                    let _ = win.set_focus();
-                    let st = app.state::<AppState>();
-                    if let Ok(sched) = st.scheduler.lock() {
-                        if let Some(h) = sched.as_ref() {
-                            h.set_minimized(false);
-                        }
-                    };
-                }
+                reveal_main_window(tray.app_handle());
             }
         });
 
@@ -477,7 +602,8 @@ pub fn run() {
     let snapshot_store = SnapshotStore::open(paths.cache_db_file()).ok();
     let cached_snapshot = snapshot_store
         .as_ref()
-        .and_then(|s| s.load_latest_snapshot().ok().flatten());
+        .and_then(|s| s.load_latest_snapshot().ok().flatten())
+        .map(Arc::new);
 
     let state = AppState {
         paths,
@@ -488,17 +614,17 @@ pub fn run() {
         pricing_meta: Arc::new(Mutex::new(pricing_meta)),
         latest_snapshot: Arc::new(Mutex::new(cached_snapshot)),
         active_scan_cancel: Arc::new(Mutex::new(None)),
+        scan_seq: Arc::new(AtomicU64::new(0)),
         scheduler: Arc::new(Mutex::new(None)),
         frame_mode: Arc::new(Mutex::new(WindowFrameMode::Win10Composited)),
+        last_maximized: Arc::new(AtomicBool::new(false)),
+        last_minimized: Arc::new(AtomicBool::new(false)),
+        window_shown: Arc::new(AtomicBool::new(false)),
     };
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.unminimize();
-                let _ = win.set_focus();
-            }
+            reveal_main_window(app);
         }))
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -514,9 +640,24 @@ pub fn run() {
                     *fm = mode;
                 };
             }
-            if let Err(err) = setup_tray(&app_handle) {
+            if let Err(err) = setup_tray(&app_handle, &settings.locale) {
                 tracing::warn!("tray setup failed: {err}");
+            } else {
+                let st = app.state::<AppState>();
+                refresh_tray_from_state(&app_handle, &st);
             }
+
+            // Failsafe: ensure main window becomes visible within 1.2s even if frontend fails to signal `window_ready`
+            let app_for_failsafe = app_handle.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                let st = app_for_failsafe.state::<AppState>();
+                if !st.window_shown.swap(true, Ordering::SeqCst) {
+                    if let Some(win) = app_for_failsafe.get_webview_window("main") {
+                        let _ = win.show();
+                    }
+                }
+            });
 
             // Start background file-watch + polling debounced scheduler
             let app_for_sched = app_handle.clone();
@@ -537,8 +678,28 @@ pub fn run() {
             }
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::Resized(_) => {
+                let app = window.app_handle();
+                let st = app.state::<AppState>();
+                if let Ok(is_max) = window.is_maximized() {
+                    let prev = st.last_maximized.swap(is_max, Ordering::Relaxed);
+                    if prev != is_max {
+                        let _ = app.emit(EVENT_WINDOW_STATE, WindowStateEvent { is_maximized: is_max });
+                    }
+                }
+                if let Ok(is_min) = window.is_minimized() {
+                    let prev = st.last_minimized.swap(is_min, Ordering::Relaxed);
+                    if prev != is_min {
+                        if let Ok(sched) = st.scheduler.lock() {
+                            if let Some(h) = sched.as_ref() {
+                                h.set_minimized(is_min);
+                            }
+                        }
+                    }
+                }
+            }
+            WindowEvent::CloseRequested { api, .. } => {
                 let app = window.app_handle();
                 let st = app.state::<AppState>();
                 let close_behavior = st
@@ -546,19 +707,31 @@ pub fn run() {
                     .lock()
                     .map(|s| s.close_behavior)
                     .unwrap_or(CloseBehavior::Tray);
-                if close_behavior == CloseBehavior::Tray {
-                    api.prevent_close();
-                    if let Ok(sched) = st.scheduler.lock() {
-                        if let Some(h) = sched.as_ref() {
-                            h.set_minimized(true);
+                match close_behavior {
+                    CloseBehavior::Tray => {
+                        api.prevent_close();
+                        st.last_minimized.store(true, Ordering::Relaxed);
+                        if let Ok(sched) = st.scheduler.lock() {
+                            if let Some(h) = sched.as_ref() {
+                                h.set_minimized(true);
+                            }
+                        }
+                        let _ = window.hide();
+                    }
+                    CloseBehavior::Quit => {
+                        if let Ok(sched) = st.scheduler.lock() {
+                            if let Some(h) = sched.as_ref() {
+                                h.shutdown();
+                            }
                         }
                     }
-                    let _ = window.hide();
                 }
             }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_state,
+            window_ready,
             trigger_refresh,
             save_settings,
             save_pricing_override,

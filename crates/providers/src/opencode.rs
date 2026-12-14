@@ -1,7 +1,7 @@
 use crate::sqlite_snapshot::SqliteSnapshot;
 use crate::util::{
     accumulate_task_metrics, dominant_category, dominant_model, json_u64, parse_epoch_utc,
-    top_tools_from_map, trim_timeline, utc_day_string,
+    resolve_root_ancestor, top_tools_from_map, trim_timeline, utc_day_string,
 };
 use crate::{AgentProvider, ProviderScanOutput};
 use chrono::{DateTime, Utc};
@@ -76,16 +76,12 @@ fn resolve_root_session(
     id: &str,
     parent_map: &BTreeMap<String, Option<String>>,
 ) -> String {
-    let mut cur = id;
-    for _ in 0..16 {
-        match parent_map.get(cur).and_then(|p| p.as_deref()) {
-            Some(parent) if !parent.is_empty() && parent != cur && parent_map.contains_key(parent) => {
-                cur = parent;
-            }
-            _ => break,
-        }
-    }
-    cur.to_string()
+    resolve_root_ancestor(id, |cur| {
+        parent_map
+            .get(cur)
+            .and_then(|p| p.as_deref())
+            .filter(|parent| parent_map.contains_key(*parent))
+    })
 }
 
 pub fn scan_opencode_db(db_path: &Path, capabilities: CapabilityFlags) -> ProviderScanOutput {

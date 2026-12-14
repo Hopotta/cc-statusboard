@@ -1,5 +1,5 @@
-import { parseModelIdentity } from "./modelIdentity";
-import { priceBuckets, sumBuckets } from "./mockData";
+import { ALL_AGENT_IDS } from "./agentMeta";
+import { createRateResolver, priceBuckets, sumBuckets, type RateResolver } from "./pricingEngine";
 import type {
   AgentId,
   ComputedDailyRow,
@@ -15,16 +15,6 @@ import type {
   TimeRange,
   TokenBuckets,
 } from "./types";
-
-const ALL_AGENT_IDS: AgentId[] = [
-  "claude-code",
-  "deepseek-harness",
-  "antigravity",
-  "codex",
-  "opencode",
-  "cursor",
-  "gemini-cli",
-];
 
 const CATEGORY_LABELS: Record<string, string> = {
   debug: "Debug / fix",
@@ -44,50 +34,6 @@ const CATEGORY_LABELS: Record<string, string> = {
   other: "Other",
 };
 
-function resolveRateCard(
-  rawModelId: string,
-  catalog: Record<string, ModelRateCard>,
-): { baseModel: string; thinkingEffort: string | null; rate: ModelRateCard | undefined } {
-  const identity = parseModelIdentity(rawModelId);
-  const candidates = [
-    rawModelId.trim(),
-    identity.baseModel,
-    ...(identity.familyFallback ? [identity.familyFallback] : []),
-  ];
-
-  for (const c of candidates) {
-    if (catalog[c]) {
-      return { baseModel: identity.baseModel, thinkingEffort: identity.thinkingEffort, rate: catalog[c] };
-    }
-  }
-  const entries = Object.entries(catalog);
-  for (const c of candidates) {
-    const low = c.toLowerCase();
-    const exactCi = entries.find(([k]) => k.toLowerCase() === low);
-    if (exactCi) {
-      return { baseModel: identity.baseModel, thinkingEffort: identity.thinkingEffort, rate: exactCi[1] };
-    }
-  }
-  let best: [number, ModelRateCard] | null = null;
-  for (const c of candidates) {
-    const low = c.toLowerCase();
-    for (const [k, card] of entries) {
-      const kl = k.toLowerCase();
-      if (kl.length >= 4 && low.startsWith(kl)) {
-        const ch = low[kl.length];
-        if (!ch || "-_:@.".includes(ch)) {
-          if (!best || kl.length > best[0]) best = [kl.length, card];
-        }
-      }
-    }
-  }
-  return {
-    baseModel: identity.baseModel,
-    thinkingEffort: identity.thinkingEffort,
-    rate: best?.[1],
-  };
-}
-
 function isoDateDaysAgo(anchorIso: string, daysAgo: number): string {
   const base = Date.parse(`${anchorIso}T00:00:00Z`);
   if (!Number.isFinite(base)) return anchorIso;
@@ -101,7 +47,7 @@ function buildContinuousHeatmap(
   minDateIso: string,
   endDateIso: string,
   selectedAgents: Set<AgentId>,
-  catalog: Record<string, ModelRateCard>,
+  resolveRate: RateResolver,
 ): ComputedDailyRow[] {
   const minMs = Date.parse(`${minDateIso}T00:00:00Z`);
   const endMs = Date.parse(`${endDateIso}T00:00:00Z`);
@@ -146,7 +92,7 @@ function buildContinuousHeatmap(
       dCw += share.tokens.cacheWrite;
       dCr += share.tokens.cacheRead;
       dRe += share.tokens.reasoning;
-      const { rate } = resolveRateCard(share.modelId, catalog);
+      const { rate } = resolveRate(share.modelId);
       dCost += priceBuckets(share.tokens, rate).costUsd;
     }
     for (const [aid, c] of Object.entries(point.tasksByAgent) as Array<[AgentId, number]>) {
@@ -181,6 +127,7 @@ export function computeDatasetFromSnapshot(
   customRange?: CustomDateRange,
 ): ComputedDataset {
   const maxDate = snapshot.maxDate || new Date().toISOString().slice(0, 10);
+  const resolveRate = createRateResolver(catalog);
   const dailyMap = new Map<string, DailyPoint>();
   for (const pt of snapshot.dailySeries) {
     dailyMap.set(pt.date, pt);
@@ -285,7 +232,7 @@ export function computeDatasetFromSnapshot(
               cacheRead: Math.round(share.tokens.cacheRead * projectScale),
               reasoning: Math.round(share.tokens.reasoning * projectScale),
             };
-      const { baseModel, thinkingEffort, rate } = resolveRateCard(share.modelId, catalog);
+      const { baseModel, thinkingEffort, rate } = resolveRate(share.modelId);
       const { costUsd, status } = priceBuckets(scaled, rate);
       const tokSum = sumBuckets(scaled);
 
@@ -385,7 +332,7 @@ export function computeDatasetFromSnapshot(
   const sessions: ComputedSessionRow[] = matchingSessions
     .map((s) => {
       const sTotal = sumBuckets(s.tokens);
-      const { baseModel, thinkingEffort, rate } = resolveRateCard(s.modelId, catalog);
+      const { baseModel, thinkingEffort, rate } = resolveRate(s.modelId);
       const { costUsd, status } = priceBuckets(s.tokens, rate);
       return {
         ...s,
@@ -485,7 +432,7 @@ export function computeDatasetFromSnapshot(
     snapshot.minDate || isoDateDaysAgo(maxDate, 181),
     maxDate >= todayIso ? maxDate : todayIso,
     selectedAgents,
-    catalog,
+    resolveRate,
   );
   const todayRow = heatmapDaily.find((r) => r.date === todayIso) ?? daily[daily.length - 1];
   const yesterdayRow = heatmapDaily.find((r) => r.date === yesterdayIso) ?? daily[daily.length - 2];

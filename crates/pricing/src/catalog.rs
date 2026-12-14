@@ -90,13 +90,20 @@ impl PricingCatalog {
             v
         };
 
-        // Precedence: user overrides > bundled/remote exact > case-insensitive exact > longest prefix
-        for layer in [&self.overrides, &self.remote, &self.bundled] {
-            if let Some(found) = lookup_in_layer(layer, &candidates) {
-                return Some(found);
+        // Precedence: user overrides > bundled ExplicitZero protection > remote > bundled
+        if let Some(found) = lookup_in_layer(&self.overrides, &candidates) {
+            return Some(found);
+        }
+        let bundled_match = lookup_in_layer(&self.bundled, &candidates);
+        if let Some(card) = bundled_match {
+            if card.status == PricingStatus::ExplicitZero {
+                return Some(card);
             }
         }
-        None
+        if let Some(found) = lookup_in_layer(&self.remote, &candidates) {
+            return Some(found);
+        }
+        bundled_match
     }
 
     pub fn price(&self, raw_model_id: &str, buckets: &TokenBuckets) -> (PicoUsd, PricingStatus) {
@@ -183,5 +190,34 @@ mod tests {
         let resolved = catalog.resolve("gemini-4-neon-ultra").unwrap();
         assert_eq!(resolved.status, PricingStatus::UserOverride);
         assert_eq!(resolved.input_per_m, 1.5);
+    }
+
+    #[test]
+    fn explicit_zero_bundled_model_is_protected_from_remote_overwrite() {
+        let mut catalog = PricingCatalog::load_bundled();
+        let mut remote = BTreeMap::new();
+        remote.insert(
+            "dots3-note-prev".to_string(),
+            ModelRateCard {
+                model_id: "dots3-note-prev".into(),
+                vendor: "OpenRouter".into(),
+                input_per_m: 9.9,
+                output_per_m: 9.9,
+                cache_write_per_m: 9.9,
+                cache_read_per_m: 1.0,
+                reasoning_per_m: None,
+                cache_write_1h_per_m: None,
+                long_context_threshold: None,
+                long_context_input_multiplier: None,
+                long_context_output_multiplier: None,
+                status: PricingStatus::Catalog,
+                effective_from: "2026-12-14".into(),
+                discount_multiplier: None,
+            },
+        );
+        catalog.set_remote_rates(remote, "2026-12-14T12:00:00Z".into());
+        let card = catalog.resolve("dots3-note-prev").unwrap();
+        assert_eq!(card.status, PricingStatus::ExplicitZero);
+        assert_eq!(card.input_per_m, 0.0);
     }
 }

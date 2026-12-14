@@ -57,7 +57,10 @@ export interface ModelRateCard {
   cacheWritePerM: number;
   cacheReadPerM: number;
   reasoningPerM?: number;
+  cacheWrite1hPerM?: number;
   longContextThreshold?: number;
+  longContextInputMultiplier?: number;
+  longContextOutputMultiplier?: number;
   status: PricingStatus;
   effectiveFrom: string;
   discountMultiplier?: number;

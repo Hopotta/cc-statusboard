@@ -37,8 +37,10 @@ const EFFORT_PATTERN = new RegExp(
   "i",
 );
 
-const VENDOR_PREFIX_PATTERN = /^(?:anthropic|openai|google|deepseek|minimax)\//i;
-const RELEASE_TAG_PATTERN = /(?:-(?:preview|exp|experimental|latest)|\-\d{8}|@\d{8})$/i;
+const VENDOR_PREFIX_PATTERN =
+  /^(?:anthropic|openai|google|deepseek|minimax|openrouter|zhipu|z-ai|moonshotai|x-ai|qwen|meta-llama)\//i;
+const RELEASE_TAG_PATTERN =
+  /(?:-(?:preview|exp|experimental|latest|thinking)|-\d{8}|@\d{8}|-\d{4}-\d{2}-\d{2})$/i;
 
 export function parseModelIdentity(rawModelId: string): ParsedModelIdentity {
   const trimmed = rawModelId.trim();

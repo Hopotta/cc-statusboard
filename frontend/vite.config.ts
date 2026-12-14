@@ -49,9 +49,9 @@ export default defineConfig({
     },
   },
   build: {
-    // This directory is shipped as Python package data. `cc-statusboard`
-    // can therefore run from any shell after `pip install`, without Node.
-    outDir: "../collector/web-ui",
+    // Default to `dist` to match `src-tauri/tauri.conf.json` (`frontendDist: "../frontend/dist"`).
+    // Legacy Python packaging can override via `VITE_OUT_DIR=../collector/web-ui`.
+    outDir: process.env.VITE_OUT_DIR || "dist",
     emptyOutDir: true,
   },
 });

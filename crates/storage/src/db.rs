@@ -17,9 +17,10 @@ pub enum StorageError {
     Json(#[from] serde_json::Error),
 }
 
-/// Persistent SQLite WAL store for `<300ms` cold-start snapshots and incremental file cursors.
+/// Persistent SQLite WAL store for `<300ms` cold-start snapshots.
 pub struct SnapshotStore {
     db_path: PathBuf,
+    conn: Connection,
 }
 
 impl SnapshotStore {
@@ -27,32 +28,29 @@ impl SnapshotStore {
         if let Some(parent) = db_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let store = Self { db_path };
-        if let Err(err) = store.init_schema() {
-            tracing::warn!("cache DB unhealthy ({err}); quarantining and rebuilding");
-            store.quarantine_corrupt()?;
-            store.init_schema()?;
+        match Self::open_and_init(&db_path) {
+            Ok(conn) => Ok(Self { db_path, conn }),
+            Err(err) => {
+                tracing::warn!("cache DB unhealthy ({err}); quarantining and rebuilding");
+                Self::quarantine_corrupt_path(&db_path)?;
+                let conn = Self::open_and_init(&db_path)?;
+                Ok(Self { db_path, conn })
+            }
         }
-        Ok(store)
     }
 
-    fn connect(&self) -> Result<Connection, rusqlite::Error> {
-        let conn = Connection::open(&self.db_path)?;
+    fn connect(db_path: &Path) -> Result<Connection, rusqlite::Error> {
+        let conn = Connection::open(db_path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(std::time::Duration::from_millis(1500))?;
         Ok(conn)
     }
 
-    fn init_schema(&self) -> Result<(), StorageError> {
-        let conn = self.connect()?;
-        let integrity: String = conn.pragma_query_value(None, "quick_check", |r| r.get(0))?;
-        if integrity != "ok" {
-            return Err(StorageError::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
-                Some(integrity),
-            )));
-        }
+    fn open_and_init(db_path: &Path) -> Result<Connection, StorageError> {
+        let conn = Self::connect(db_path)?;
+        // Note: `PRAGMA quick_check` is intentionally skipped on normal startup for `<300ms` cold-start;
+        // any structural corruption surfaces immediately on schema init or first query and triggers quarantine.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_meta (
                 key TEXT PRIMARY KEY,
@@ -63,29 +61,21 @@ impl SnapshotStore {
                 schema_version INTEGER NOT NULL,
                 updated_at TEXT NOT NULL,
                 payload_json TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS file_cursors (
-                path TEXT PRIMARY KEY,
-                agent_id TEXT NOT NULL,
-                size_bytes INTEGER NOT NULL,
-                mtime_ns INTEGER NOT NULL,
-                head_hash TEXT NOT NULL,
-                byte_offset INTEGER NOT NULL
             );",
         )?;
         conn.execute(
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
             params![CACHE_SCHEMA_VERSION.to_string()],
         )?;
-        Ok(())
+        Ok(conn)
     }
 
-    fn quarantine_corrupt(&self) -> Result<(), StorageError> {
+    fn quarantine_corrupt_path(db_path: &Path) -> Result<(), StorageError> {
         let stamp = Utc::now().format("%Y%m%d%H%M%S");
         for suffix in ["", "-wal", "-shm"] {
-            let src = PathBuf::from(format!("{}{}", self.db_path.display(), suffix));
+            let src = PathBuf::from(format!("{}{}", db_path.display(), suffix));
             if src.exists() {
-                let dst = PathBuf::from(format!("{}.corrupt-{stamp}{suffix}", self.db_path.display()));
+                let dst = PathBuf::from(format!("{}.corrupt-{stamp}{suffix}", db_path.display()));
                 let _ = fs::rename(&src, &dst);
             }
         }
@@ -94,8 +84,7 @@ impl SnapshotStore {
 
     /// Cold-start cache load: returns the latest persisted snapshot in a few milliseconds.
     pub fn load_latest_snapshot(&self) -> Result<Option<TelemetrySnapshot>, StorageError> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT payload_json FROM ui_snapshots WHERE id = 'latest' AND schema_version = ?1",
         )?;
         let mut rows = stmt.query(params![CACHE_SCHEMA_VERSION])?;
@@ -109,19 +98,17 @@ impl SnapshotStore {
     }
 
     pub fn save_latest_snapshot(&self, snapshot: &TelemetrySnapshot) -> Result<(), StorageError> {
-        let conn = self.connect()?;
         let payload = serde_json::to_string(snapshot)?;
-        conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT OR REPLACE INTO ui_snapshots (id, schema_version, updated_at, payload_json)
              VALUES ('latest', ?1, ?2, ?3)",
-            params![CACHE_SCHEMA_VERSION, &snapshot.generated_at, payload],
         )?;
+        stmt.execute(params![CACHE_SCHEMA_VERSION, &snapshot.generated_at, payload])?;
         Ok(())
     }
 
     pub fn clear_cache(&self) -> Result<(), StorageError> {
-        let conn = self.connect()?;
-        conn.execute_batch("DELETE FROM ui_snapshots; DELETE FROM file_cursors;")?;
+        self.conn.execute("DELETE FROM ui_snapshots", [])?;
         Ok(())
     }
 

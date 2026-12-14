@@ -134,3 +134,39 @@ fn live_local_scan_diagnostics_smoke() {
     }
     assert!(snap.agents.iter().any(|a| a.id == AgentId::ClaudeCode));
 }
+
+#[test]
+fn warm_file_parse_cache_matches_cold_scan_and_invalidates_on_append() {
+    use statusboard_providers::claude_code::{scan_claude_root, ClaudeCodeProvider};
+    use statusboard_providers::AgentProvider;
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    let dir = TempDir::new().unwrap();
+    let slug = dir.path().join("proj-cache");
+    std::fs::create_dir_all(&slug).unwrap();
+    let file_path = slug.join("sess-cache.jsonl");
+
+    {
+        let mut f = File::create(&file_path).unwrap();
+        writeln!(f, r#"{{"type":"user","timestamp":"2026-11-01T10:00:00Z","cwd":"D:\\cache","message":{{"role":"user","content":"init"}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"assistant","timestamp":"2026-11-01T10:00:10Z","message":{{"id":"m1","model":"claude-sonnet-4-5","usage":{{"input_tokens":100,"output_tokens":50}}}}}}"#).unwrap();
+    }
+
+    statusboard_scanner::clear_scan_caches();
+    let cold = scan_claude_root(dir.path(), ClaudeCodeProvider.capabilities());
+    let warm = scan_claude_root(dir.path(), ClaudeCodeProvider.capabilities());
+    assert_eq!(cold.sessions.len(), 1);
+    assert_eq!(cold.sessions[0].tokens, warm.sessions[0].tokens);
+    assert_eq!(cold.daily_tokens, warm.daily_tokens);
+
+    // Append a new assistant message -> file length changes -> cache must invalidate immediately
+    {
+        let mut f = OpenOptions::new().append(true).open(&file_path).unwrap();
+        writeln!(f, r#"{{"type":"assistant","timestamp":"2026-11-01T10:01:00Z","message":{{"id":"m2","model":"claude-sonnet-4-5","usage":{{"input_tokens":200,"output_tokens":75}}}}}}"#).unwrap();
+    }
+    let after_append = scan_claude_root(dir.path(), ClaudeCodeProvider.capabilities());
+    assert_eq!(after_append.sessions[0].tokens.input, 300);
+    assert_eq!(after_append.sessions[0].tokens.output, 125);
+}

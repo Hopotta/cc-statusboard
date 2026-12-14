@@ -1,5 +1,4 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { AGENT_PROFILES } from "../mockData";
 import type { PricingSyncMeta } from "../pricingSync";
 import { VERSION_INFO } from "../version";
 import type { I18nDict, Locale } from "../i18n";
@@ -61,7 +60,7 @@ export function SettingsModal({
   refresh,
   onRefreshChange,
   models,
-  agents = AGENT_PROFILES,
+  agents = [],
   pricingSyncMeta,
   pricingSyncing,
   onSyncPricing,
@@ -73,6 +72,27 @@ export function SettingsModal({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const titleId = useId();
   const [tab, setTab] = useState<SettingsTab>("appearance");
+  const [intervalDraft, setIntervalDraft] = useState(String(refresh.intervalSeconds));
+  const [pathDrafts, setPathDrafts] = useState<Partial<Record<AgentId, string>>>(refresh.customPaths);
+  const debounceTimerRef = useRef<number | null>(null);
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
+
+  useEffect(() => {
+    setIntervalDraft(String(refresh.intervalSeconds));
+  }, [refresh.intervalSeconds]);
+
+  useEffect(() => {
+    setPathDrafts(refresh.customPaths);
+  }, [refresh.customPaths]);
+
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -120,14 +140,44 @@ export function SettingsModal({
     { id: "about", label: t.tabAbout, icon: SettingsIcon },
   ];
 
+  const scheduleCommit = (patch: Partial<RefreshSettings>) => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+    }
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = null;
+      onRefreshChange({ ...refreshRef.current, ...patch });
+    }, 400);
+  };
+
+  const commitIntervalNow = (raw: string) => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    const clamped = Math.min(3600, Math.max(1, Math.round(Number(raw) || 5)));
+    setIntervalDraft(String(clamped));
+    if (clamped !== refreshRef.current.intervalSeconds) {
+      onRefreshChange({ ...refreshRef.current, intervalSeconds: clamped });
+    }
+  };
+
   const handleCustomPathChange = (agentId: AgentId, value: string) => {
-    onRefreshChange({
-      ...refresh,
-      customPaths: {
-        ...refresh.customPaths,
-        [agentId]: value,
-      },
-    });
+    const nextPaths = { ...pathDrafts, [agentId]: value };
+    setPathDrafts(nextPaths);
+    scheduleCommit({ customPaths: nextPaths });
+  };
+
+  const commitCustomPathNow = (agentId: AgentId, value: string) => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    const nextPaths = { ...pathDrafts, [agentId]: value };
+    setPathDrafts(nextPaths);
+    if (refreshRef.current.customPaths[agentId] !== value) {
+      onRefreshChange({ ...refreshRef.current, customPaths: nextPaths });
+    }
   };
 
   return (
@@ -438,14 +488,16 @@ export function SettingsModal({
                             type="number"
                             min={1}
                             max={3600}
-                            value={refresh.intervalSeconds}
-                            onChange={(e) =>
-                              onRefreshChange({
-                                ...refresh,
-                                intervalSeconds: Math.max(1, Number(e.target.value) || 5),
-                              })
-                            }
-                            className="tnum w-20 rounded-md px-2.5 py-1 text-[12.5px] outline-none"
+                            value={intervalDraft}
+                            onChange={(e) => {
+                              setIntervalDraft(e.target.value);
+                              const num = Number(e.target.value);
+                              if (Number.isFinite(num) && num >= 1 && num <= 3600) {
+                                scheduleCommit({ intervalSeconds: Math.round(num) });
+                              }
+                            }}
+                            onBlur={(e) => commitIntervalNow(e.target.value)}
+                            className="tnum w-20 rounded-md px-2.5 py-1 text-[12.5px]"
                             style={{
                               backgroundColor: "var(--bg-surface)",
                               border: "1px solid var(--border-strong)",
@@ -542,7 +594,7 @@ export function SettingsModal({
                       {t.shortcutsLabel}
                     </div>
                     <div className="grid grid-cols-2 gap-1.5 tnum">
-                      <span>Ctrl + R · {t.refreshTooltip.split(" ")[0]}</span>
+                      <span>Ctrl + R · {t.shortcutRefresh}</span>
                       <span>Ctrl + , · {t.settingsTitle}</span>
                       <span>Alt + 1 / 2 / 3 · {t.layoutLabel}</span>
                       <span>Esc · {t.close}</span>
@@ -687,10 +739,11 @@ export function SettingsModal({
                         </div>
                         <input
                           type="text"
-                          value={refresh.customPaths[agent.id] ?? agent.detectedPath}
+                          value={pathDrafts[agent.id] ?? agent.detectedPath}
                           onChange={(e) => handleCustomPathChange(agent.id, e.target.value)}
+                          onBlur={(e) => commitCustomPathNow(agent.id, e.target.value)}
                           aria-label={`${agent.name} path`}
-                          className="mono-id mt-2 w-full rounded-md px-2.5 py-1 text-[11.5px] outline-none"
+                          className="mono-id mt-2 w-full rounded-md px-2.5 py-1 text-[11.5px]"
                           style={{
                             backgroundColor: "var(--bg-subtle)",
                             color: "var(--text-secondary)",

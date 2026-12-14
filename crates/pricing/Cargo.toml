@@ -14,5 +14,4 @@ reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 statusboard-domain = { workspace = true }
-thiserror = { workspace = true }
 tracing = { workspace = true }

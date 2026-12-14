@@ -4,6 +4,95 @@ use statusboard_domain::{
     TimelineEvent, TokenBuckets, ToolCount, MAX_TASK_DURATION_SECONDS,
 };
 use std::collections::BTreeMap;
+use std::io::BufRead;
+
+pub const INJECTED_PREFIXES: &[&str] = &[
+    "<command-",
+    "<local-command-",
+    "[Request interrupted",
+    "<task-notification",
+];
+
+pub fn has_injected_prefix(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    INJECTED_PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+/// Safely extract a `YYYY-MM-DD` UTC day key without risking UTF-8 char-boundary panics.
+pub fn extract_utc_day(raw: &str) -> Option<String> {
+    if let Some(dt) = parse_iso_utc(raw) {
+        return Some(utc_day_string(&dt));
+    }
+    let trimmed = raw.trim();
+    if trimmed.len() >= 10 && trimmed.is_char_boundary(10) {
+        let prefix = &trimmed[..10];
+        let b = prefix.as_bytes();
+        if b[0..4].iter().all(u8::is_ascii_digit)
+            && b[4] == b'-'
+            && b[5..7].iter().all(u8::is_ascii_digit)
+            && b[7] == b'-'
+            && b[8..10].iter().all(u8::is_ascii_digit)
+        {
+            return Some(prefix.to_string());
+        }
+    }
+    None
+}
+
+/// Resolve the root ancestor in a parent-link graph with a 16-hop cycle guard.
+pub fn resolve_root_ancestor<'a, F>(id: &'a str, mut parent_of: F) -> String
+where
+    F: FnMut(&str) -> Option<&'a str>,
+{
+    let mut cur = id;
+    for _ in 0..16 {
+        match parent_of(cur) {
+            Some(parent) if !parent.is_empty() && parent != cur => {
+                cur = parent;
+            }
+            _ => break,
+        }
+    }
+    cur.to_string()
+}
+
+/// Stream JSONL lines while reusing a single `String` line buffer to avoid per-line heap churn.
+/// Returns `(parsed_objects, skipped_lines)` after invoking `on_entry` for every JSON object line.
+pub fn for_each_jsonl_line<R, F>(mut reader: R, mut on_entry: F) -> (u64, u64)
+where
+    R: BufRead,
+    F: FnMut(Value),
+{
+    let mut buf = String::with_capacity(4096);
+    let mut parsed = 0u64;
+    let mut skipped = 0u64;
+    loop {
+        buf.clear();
+        match reader.read_line(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let trimmed = buf.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(entry) if entry.is_object() => {
+                        parsed += 1;
+                        on_entry(entry);
+                    }
+                    _ => {
+                        skipped += 1;
+                    }
+                }
+            }
+            Err(_) => {
+                skipped += 1;
+                break;
+            }
+        }
+    }
+    (parsed, skipped)
+}
 
 /// Parse ISO-8601 timestamp string into `DateTime<Utc>`.
 pub fn parse_iso_utc(raw: &str) -> Option<DateTime<Utc>> {

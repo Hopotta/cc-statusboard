@@ -1,11 +1,11 @@
 import { useMemo, useState } from "react";
-import { AGENT_PROFILES, SAMPLE_SESSIONS } from "../mockData";
 import {
   formatCompactTokens,
   formatDuration,
   formatEstimatedUsd,
   formatPercent,
 } from "../formatters";
+import { resolveRateCard } from "../pricingEngine";
 import type { I18nDict, Locale } from "../i18n";
 import type {
   AgentId,
@@ -30,13 +30,14 @@ import {
 } from "../components/VisualPrimitives";
 import { RangePicker } from "../components/RangePicker";
 import { GlassSelect } from "../components/GlassSelect";
+import { useAgentMap, useProgressiveList } from "../hooks/useListHelpers";
 
 type SortKey = "recent" | "tokens" | "cost" | "tasks";
 
 export function SchemeC({
   dataset,
-  agents = AGENT_PROFILES,
-  allSessions = SAMPLE_SESSIONS,
+  agents = [],
+  allSessions = [],
   selectedAgents,
   onFocusSingleAgent,
   onSelectAllAgents,
@@ -86,6 +87,14 @@ export function SchemeC({
   const [selectedSessionId, setSelectedSessionId] = useState<string>(
     () => dataset.sessions[0]?.id ?? "",
   );
+  const agentMap = useAgentMap(agents);
+
+  const connectedAgentIds = useMemo(() => {
+    const connected = agents.filter((a) => a.state !== "not_detected").map((a) => a.id);
+    return connected.length > 0 ? connected : agents.map((a) => a.id);
+  }, [agents]);
+  const allAgentsSelected =
+    connectedAgentIds.length > 0 && connectedAgentIds.every((id) => selectedAgents.has(id));
 
   const projectsByAgent = useMemo(() => {
     const map = new Map<AgentId, string[]>();
@@ -124,6 +133,19 @@ export function SchemeC({
   }, [dataset.sessions, search, sortBy]);
 
   const activeSession = rows.find((r) => r.id === selectedSessionId) ?? rows[0] ?? null;
+  const activeSessionRateCard = useMemo(
+    () =>
+      activeSession
+        ? resolveRateCard(activeSession.modelId, catalog).rate ??
+          resolveRateCard(activeSession.displayModelId, catalog).rate
+        : undefined,
+    [activeSession, catalog],
+  );
+  const {
+    visibleItems: visibleRows,
+    hasMore: hasMoreRows,
+    sentinelRef: rowsSentinelRef,
+  } = useProgressiveList(rows);
 
   const toggleExpand = (id: AgentId) => {
     setExpandedAgents((prev) => {
@@ -175,9 +197,9 @@ export function SchemeC({
             className="mb-1 flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left font-medium"
             style={{
               backgroundColor:
-                selectedAgents.size >= 6 && !projectFilter ? "var(--bg-active)" : "transparent",
+                allAgentsSelected && !projectFilter ? "var(--bg-active)" : "transparent",
               color:
-                selectedAgents.size >= 6 && !projectFilter
+                allAgentsSelected && !projectFilter
                   ? "var(--accent-text)"
                   : "var(--text-primary)",
             }}
@@ -355,7 +377,7 @@ export function SchemeC({
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder={t.searchSessions}
-                  className="w-40 rounded-md py-1 pl-7 pr-2 text-[12px] outline-none"
+                  className="w-40 rounded-md py-1 pl-7 pr-2 text-[12px]"
                   style={{
                     backgroundColor: "var(--bg-subtle)",
                     color: "var(--text-primary)",
@@ -459,12 +481,12 @@ export function SchemeC({
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map((s) => {
-                    const ag = agents.find((a) => a.id === s.agentId);
+                  {visibleRows.map((s) => {
+                    const ag = agentMap.get(s.agentId);
                     const selected = activeSession?.id === s.id;
                     return (
                       <tr
-                        key={s.id}
+                        key={`${s.agentId}:${s.id}`}
                         onClick={() => {
                           setSelectedSessionId(s.id);
                           if (!inspectorOpen) setInspectorOpen(true);
@@ -544,6 +566,7 @@ export function SchemeC({
                   })}
                 </tbody>
               </table>
+              {hasMoreRows && <div ref={rowsSentinelRef} className="h-6" />}
             </div>
           </div>
         </div>
@@ -575,7 +598,7 @@ export function SchemeC({
             {activeSession ? (
               <SessionInspectorBody
                 session={activeSession}
-                rateCard={catalog[activeSession.displayModelId] ?? catalog[activeSession.modelId]}
+                rateCard={activeSessionRateCard}
                 catalogVersion={pricingSyncMeta?.catalogVersion}
                 catalogSource={pricingSyncMeta?.source}
                 t={t}

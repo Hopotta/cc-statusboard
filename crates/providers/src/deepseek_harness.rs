@@ -1,6 +1,7 @@
+use crate::file_cache::FileParseCache;
 use crate::util::{
-    accumulate_task_metrics, dominant_category, dominant_model, json_i64, json_u64,
-    parse_epoch_utc, parse_iso_utc, top_tools_from_map, trim_timeline, utc_day_string,
+    accumulate_task_metrics, dominant_category, dominant_model, for_each_jsonl_line, json_i64,
+    json_u64, parse_epoch_utc, parse_iso_utc, top_tools_from_map, trim_timeline, utc_day_string,
 };
 use crate::{AgentProvider, ProviderScanOutput};
 use chrono::{DateTime, Utc};
@@ -13,10 +14,20 @@ use statusboard_domain::{
 };
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 use walkdir::WalkDir;
+
+fn dsh_cache() -> &'static FileParseCache<Option<ZstdFileScan>> {
+    static CACHE: OnceLock<FileParseCache<Option<ZstdFileScan>>> = OnceLock::new();
+    CACHE.get_or_init(FileParseCache::new)
+}
+
+pub fn clear_cache() {
+    dsh_cache().clear();
+}
 
 pub struct DeepSeekHarnessProvider;
 
@@ -219,53 +230,40 @@ fn extract_usage_from_dsh_entry(entry: &Value) -> Option<(TokenBuckets, Option<S
     Some((buckets, model))
 }
 
-fn scan_zstd_session(
-    path: &Path,
-    session_id: &str,
-    cache_hint: Option<&ProjCacheInfo>,
-    out: &mut ProviderScanOutput,
-) -> Option<SessionRecord> {
+#[derive(Clone, Default)]
+struct ZstdFileScan {
+    parsed_records: u64,
+    skipped_records: u64,
+    cwd: Option<String>,
+    last_model: Option<String>,
+    first_ts: Option<DateTime<Utc>>,
+    last_ts: Option<DateTime<Utc>>,
+    total_buckets: TokenBuckets,
+    model_usage: BTreeMap<String, TokenBuckets>,
+    daily_usage: BTreeMap<String, BTreeMap<String, TokenBuckets>>,
+    task_dts: Vec<DateTime<Utc>>,
+    tool_counts: BTreeMap<String, u64>,
+    prompt_cats: BTreeMap<String, u64>,
+    timeline: Vec<TimelineEvent>,
+}
+
+fn parse_zstd_file(path: &Path) -> Option<ZstdFileScan> {
     let file = File::open(path).ok()?;
     let decoder = StreamingDecoder::new(BufReader::new(file)).ok()?;
     let reader = BufReader::with_capacity(64 * 1024, decoder);
 
-    let mut cwd = cache_hint.and_then(|c| c.cwd.clone());
-    let mut current_model = cache_hint
-        .and_then(|c| c.model.clone())
-        .unwrap_or_else(|| "deepseek-flash".to_string());
-    let mut first_ts: Option<DateTime<Utc>> = None;
-    let mut last_ts: Option<DateTime<Utc>> = None;
-    let mut total_buckets = TokenBuckets::default();
-    let mut model_usage: BTreeMap<String, TokenBuckets> = BTreeMap::new();
-    let mut daily_usage: BTreeMap<String, BTreeMap<String, TokenBuckets>> = BTreeMap::new();
-    let mut task_dts: Vec<DateTime<Utc>> = Vec::new();
-    let mut tool_counts: BTreeMap<String, u64> = BTreeMap::new();
-    let mut prompt_cats: BTreeMap<String, u64> = BTreeMap::new();
-    let mut timeline: Vec<TimelineEvent> = Vec::new();
+    let mut scan = ZstdFileScan::default();
+    let mut current_model: Option<String> = None;
 
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
-            out.profile.skipped_records += 1;
-            continue;
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_str::<Value>(trimmed) else {
-            out.profile.skipped_records += 1;
-            continue;
-        };
-        out.profile.parsed_records += 1;
-
+    let (parsed_records, skipped_records) = for_each_jsonl_line(reader, |entry| {
         let dt_opt = extract_ts(&entry);
         if let Some(dt) = dt_opt {
-            first_ts = Some(first_ts.map_or(dt, |p| p.min(dt)));
-            last_ts = Some(last_ts.map_or(dt, |p| p.max(dt)));
+            scan.first_ts = Some(scan.first_ts.map_or(dt, |p| p.min(dt)));
+            scan.last_ts = Some(scan.last_ts.map_or(dt, |p| p.max(dt)));
         }
 
-        if cwd.is_none() {
-            cwd = entry
+        if scan.cwd.is_none() {
+            scan.cwd = entry
                 .get("cwd")
                 .or_else(|| entry.get("workingDirectory"))
                 .and_then(Value::as_str)
@@ -278,7 +276,7 @@ fn scan_zstd_session(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            current_model = m.to_string();
+            current_model = Some(m.to_string());
         }
 
         let role = entry
@@ -288,8 +286,8 @@ fn scan_zstd_session(
             .unwrap_or("");
         if role == "user" || role == "user_message" {
             if let Some(dt) = dt_opt {
-                task_dts.push(dt);
-                timeline.push(TimelineEvent {
+                scan.task_dts.push(dt);
+                scan.timeline.push(TimelineEvent {
                     t: dt.to_rfc3339(),
                     kind: "user".to_string(),
                     label: "user".to_string(),
@@ -301,7 +299,7 @@ fn scan_zstd_session(
                 .and_then(Value::as_str)
             {
                 let slug = classify_prompt(txt);
-                *prompt_cats.entry(slug.to_string()).or_insert(0) += 1;
+                *scan.prompt_cats.entry(slug.to_string()).or_insert(0) += 1;
             }
         } else if role == "tool" || role == "tool_call" || role == "tool_use" {
             let name = entry
@@ -309,9 +307,9 @@ fn scan_zstd_session(
                 .or_else(|| entry.get("toolName"))
                 .and_then(Value::as_str)
                 .unwrap_or("tool");
-            *tool_counts.entry(name.to_string()).or_insert(0) += 1;
+            *scan.tool_counts.entry(name.to_string()).or_insert(0) += 1;
             if let Some(dt) = dt_opt {
-                timeline.push(TimelineEvent {
+                scan.timeline.push(TimelineEvent {
                     t: dt.to_rfc3339(),
                     kind: "tool".to_string(),
                     label: name.to_string(),
@@ -325,9 +323,9 @@ fn scan_zstd_session(
                     .or_else(|| call.get("name"))
                     .and_then(Value::as_str)
                     .unwrap_or("tool");
-                *tool_counts.entry(name.to_string()).or_insert(0) += 1;
+                *scan.tool_counts.entry(name.to_string()).or_insert(0) += 1;
                 if let Some(dt) = dt_opt {
-                    timeline.push(TimelineEvent {
+                    scan.timeline.push(TimelineEvent {
                         t: dt.to_rfc3339(),
                         kind: "tool".to_string(),
                         label: name.to_string(),
@@ -337,11 +335,16 @@ fn scan_zstd_session(
         }
 
         if let Some((buckets, model_opt)) = extract_usage_from_dsh_entry(&entry) {
-            let m = model_opt.unwrap_or_else(|| current_model.clone());
-            total_buckets.add_assign(&buckets);
-            model_usage.entry(m.clone()).or_default().add_assign(&buckets);
+            let m = model_opt
+                .or_else(|| current_model.clone())
+                .unwrap_or_default();
+            scan.total_buckets.add_assign(&buckets);
+            scan.model_usage
+                .entry(m.clone())
+                .or_default()
+                .add_assign(&buckets);
             if let Some(dt) = dt_opt {
-                daily_usage
+                scan.daily_usage
                     .entry(utc_day_string(&dt))
                     .or_default()
                     .entry(m)
@@ -349,55 +352,96 @@ fn scan_zstd_session(
                     .add_assign(&buckets);
             }
         }
+    });
+
+    scan.parsed_records = parsed_records;
+    scan.skipped_records = skipped_records;
+    scan.last_model = current_model;
+    scan.task_dts.sort();
+    Some(scan)
+}
+
+fn scan_zstd_session(
+    path: &Path,
+    session_id: &str,
+    cache_hint: Option<&ProjCacheInfo>,
+    out: &mut ProviderScanOutput,
+) -> Option<SessionRecord> {
+    let mut scan = dsh_cache().get_or_parse(path, parse_zstd_file)?;
+    out.profile.parsed_records += scan.parsed_records;
+    out.profile.skipped_records += scan.skipped_records;
+
+    let default_model = cache_hint
+        .and_then(|c| c.model.clone())
+        .or_else(|| scan.last_model.clone())
+        .unwrap_or_else(|| "deepseek-flash".to_string());
+
+    // Fill any empty-key usage records with hint/default model
+    if let Some(empty_buckets) = scan.model_usage.remove("") {
+        scan.model_usage
+            .entry(default_model.clone())
+            .or_default()
+            .add_assign(&empty_buckets);
+    }
+    for models in scan.daily_usage.values_mut() {
+        if let Some(empty_buckets) = models.remove("") {
+            models
+                .entry(default_model.clone())
+                .or_default()
+                .add_assign(&empty_buckets);
+        }
     }
 
+    let cwd = scan.cwd.or_else(|| cache_hint.and_then(|c| c.cwd.clone()));
+    let mut first_ts = scan.first_ts;
+    let mut last_ts = scan.last_ts;
+
     // Fallback to exact projcache totals if zstd stream used a newer schema for usage rows
-    if total_buckets.is_zero() {
+    if scan.total_buckets.is_zero() {
         if let Some(hint) = cache_hint {
             if !hint.totals.is_zero() {
-                total_buckets = hint.totals;
+                scan.total_buckets = hint.totals;
                 let m = hint
                     .model
                     .clone()
-                    .unwrap_or_else(|| current_model.clone());
-                model_usage
+                    .unwrap_or_else(|| default_model.clone());
+                scan.model_usage
                     .entry(m.clone())
                     .or_default()
-                    .add_assign(&total_buckets);
+                    .add_assign(&scan.total_buckets);
                 let dt = last_ts
                     .or(hint.updated_at)
                     .unwrap_or_else(Utc::now);
-                daily_usage
+                scan.daily_usage
                     .entry(utc_day_string(&dt))
                     .or_default()
                     .entry(m)
                     .or_default()
-                    .add_assign(&total_buckets);
+                    .add_assign(&scan.total_buckets);
                 first_ts = first_ts.or(Some(dt));
                 last_ts = last_ts.or(Some(dt));
             }
         }
     }
 
-    if total_buckets.is_zero() && task_dts.is_empty() {
+    if scan.total_buckets.is_zero() && scan.task_dts.is_empty() {
         return None;
     }
 
-    for (day, models) in daily_usage {
+    for (day, models) in scan.daily_usage {
         let day_entry = out.daily_tokens.entry(day).or_default();
         for (m, b) in models {
             day_entry.entry(m).or_default().add_assign(&b);
         }
     }
 
-    task_dts.sort();
     accumulate_task_metrics(
-        &task_dts,
+        &scan.task_dts,
         &mut out.daily_tasks,
         &mut out.daily_active_secs,
         &mut out.hourly_tasks,
     );
-    for (slug, c) in &prompt_cats {
+    for (slug, c) in &scan.prompt_cats {
         *out.prompt_categories.entry(slug.clone()).or_insert(0) += *c;
     }
 
@@ -420,17 +464,17 @@ fn scan_zstd_session(
         agent_id: AgentId::DeepSeekHarness,
         project,
         project_path,
-        model_id: dominant_model(&model_usage),
+        model_id: dominant_model(&scan.model_usage),
         started_at,
         last_active_at,
-        tasks: task_dts.len() as u64,
-        active_seconds: compute_active_time_secs(&task_dts),
+        tasks: scan.task_dts.len() as u64,
+        active_seconds: compute_active_time_secs(&scan.task_dts),
         subagent_files: 0,
-        tokens: total_buckets,
+        tokens: scan.total_buckets,
         token_completeness: TokenCompleteness::Exact,
-        top_tools: top_tools_from_map(&tool_counts, 8),
-        prompt_category: dominant_category(&prompt_cats),
-        timeline: trim_timeline(timeline, 60),
+        top_tools: top_tools_from_map(&scan.tool_counts, 8),
+        prompt_category: dominant_category(&scan.prompt_cats),
+        timeline: trim_timeline(scan.timeline, 60),
     })
 }
 

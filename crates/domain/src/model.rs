@@ -341,12 +341,8 @@ pub fn project_label_from_cwd(cwd: Option<&str>) -> String {
     if stripped.is_empty() {
         return trimmed.to_string();
     }
-    let last = stripped.rsplit('/').next().unwrap_or("");
-    if last.is_empty() || (last.len() <= 2 && last.ends_with(':')) {
-        let parts: Vec<&str> = stripped.split('/').filter(|p| !p.is_empty()).collect();
-        if parts.len() >= 2 {
-            return parts[parts.len() - 1].to_string();
-        }
+    let last = stripped.rsplit('/').next().unwrap_or(trimmed);
+    if last.len() <= 2 && last.ends_with(':') {
         return trimmed.to_string();
     }
     last.to_string()

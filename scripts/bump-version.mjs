@@ -66,7 +66,7 @@ if (fs.existsSync(tauriPath)) {
 
 console.log(`Synced version -> v${nextVersion} (channel=${meta.releaseChannel}, catalog=${meta.pricingCatalogVersion})`);
 console.log(`Next release steps:`);
-console.log(`  git add version.json frontend/package.json`);
+console.log(`  git add version.json frontend/package.json Cargo.toml src-tauri/tauri.conf.json`);
 console.log(`  git commit -m "chore(release): bump version to v${nextVersion}"`);
 console.log(`  git tag -a v${nextVersion} -m "Release v${nextVersion}"`);
-console.log(`  git push origin main --tags`);
+console.log(`  git push origin HEAD --tags`);

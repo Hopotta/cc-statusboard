@@ -15,6 +15,10 @@ interface GlassPopoverProps {
  * Renders a floating Apple frosted-glass popover directly into `document.body`
  * via React Portal so it NEVER sits inside a parent `backdrop-filter` backdrop root.
  * Also handles click-outside and Escape dismissal cleanly.
+ *
+ * NOTE: Because `document.body` sits below the browser Top Layer, do NOT mount
+ * `GlassPopover` inside a modal `<dialog>` opened via `showModal()` without
+ * switching its portal target into the dialog container or using `popover="auto"`.
  */
 export function GlassPopover({
   open,
@@ -26,7 +30,11 @@ export function GlassPopover({
   children,
 }: GlassPopoverProps) {
   const panelRef = useRef<HTMLDivElement | null>(null);
-  const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
+  const [coords, setCoords] = useState<{
+    top: number;
+    left: number;
+    placement: "bottom" | "top";
+  } | null>(null);
 
   useLayoutEffect(() => {
     if (!open) {
@@ -45,11 +53,13 @@ export function GlassPopover({
       left = Math.max(12, Math.min(left, window.innerWidth - panelWidth - 12));
 
       let top = rect.bottom + 8;
+      let placement: "bottom" | "top" = "bottom";
       if (top + panelHeight > window.innerHeight - 12 && rect.top - panelHeight - 8 > 12) {
         top = rect.top - panelHeight - 8;
+        placement = "top";
       }
 
-      setCoords({ top, left });
+      setCoords({ top, left, placement });
     };
 
     updatePosition();
@@ -95,6 +105,7 @@ export function GlassPopover({
     <div
       ref={panelRef}
       role="dialog"
+      data-placement={coords?.placement ?? "bottom"}
       className={`glass-floating glass-popover-enter fixed z-[70] rounded-2xl text-[13px] ${widthClass} ${className}`}
       style={{
         top: coords ? `${coords.top}px` : "-9999px",

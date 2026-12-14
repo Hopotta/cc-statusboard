@@ -6,6 +6,15 @@ import type {
 } from "./types";
 import type { PricingSyncMeta } from "./pricingSync";
 
+export interface RefreshAck {
+  generatedAt: string;
+  scanDurationMs: number;
+}
+
+export interface WindowStateEvent {
+  isMaximized: boolean;
+}
+
 interface GlobalTauriApi {
   core: {
     invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -50,9 +59,20 @@ export async function listenSnapshotUpdates(
   });
 }
 
+export async function listenWindowState(
+  handler: (state: WindowStateEvent) => void,
+): Promise<() => void> {
+  const listen = window.__TAURI__?.event?.listen;
+  if (!listen) return () => {};
+  return listen<WindowStateEvent>("statusboard:window-state", (ev) => {
+    handler(ev.payload);
+  });
+}
+
 export const tauriApi = {
   getBootstrapState: () => invoke<BootstrapPayload>("get_bootstrap_state"),
-  triggerRefresh: () => invoke<TelemetrySnapshot | null>("trigger_refresh"),
+  windowReady: () => invoke<void>("window_ready"),
+  triggerRefresh: () => invoke<RefreshAck | null>("trigger_refresh"),
   saveSettings: (settings: PersistedAppSettings) =>
     invoke<PersistedAppSettings>("save_settings", { settings }),
   savePricingOverride: (card: ModelRateCard) =>
@@ -63,7 +83,7 @@ export const tauriApi = {
       meta: PricingSyncMeta;
       offlineFallback: boolean;
     }>("sync_remote_pricing"),
-  rebuildCache: () => invoke<TelemetrySnapshot | null>("rebuild_cache"),
+  rebuildCache: () => invoke<RefreshAck | null>("rebuild_cache"),
   exportDiagnostics: () =>
     invoke<{ path: string; unpricedCount: number }>("export_diagnostics"),
   windowMinimize: () => invoke<void>("window_minimize"),

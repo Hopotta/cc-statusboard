@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { DATA_DATE_BOUNDS } from "../mockData";
+import { DEFAULT_DATE_BOUNDS } from "../agentMeta";
 import type { I18nDict, Locale } from "../i18n";
 import type { CustomDateRange, TimeRange } from "../types";
 import { GlassPopover } from "./GlassPopover";
@@ -149,13 +149,6 @@ function MonthGrid({
               key={iso}
               className="relative flex h-8 items-center justify-center"
               style={{
-                backgroundColor: isInRange
-                  ? "var(--accent-soft)"
-                  : isStart && rangeStart !== rangeEnd
-                    ? "linear-gradient(to right, transparent 50%, var(--accent-soft) 50%)"
-                    : isEnd && rangeStart !== rangeEnd
-                      ? "linear-gradient(to left, transparent 50%, var(--accent-soft) 50%)"
-                      : undefined,
                 background:
                   isStart && rangeStart !== rangeEnd
                     ? "linear-gradient(to right, transparent 50%, var(--accent-soft) 50%)"
@@ -199,7 +192,7 @@ export function RangePicker({
   customRange,
   onRangeChange,
   onCustomRangeApply,
-  dateBounds = DATA_DATE_BOUNDS,
+  dateBounds = DEFAULT_DATE_BOUNDS,
   t,
   locale = "zh-CN",
   variant = "segmented",
@@ -210,6 +203,7 @@ export function RangePicker({
   const [pickingEnd, setPickingEnd] = useState(false);
   const [hoverDay, setHoverDay] = useState<string | null>(null);
   const customBtnRef = useRef<HTMLButtonElement | null>(null);
+  const prevOpenRef = useRef(false);
 
   // Right calendar month defaults to the month of customRange.end (left is month - 1)
   const [rightYM, setRightYM] = useState(() => {
@@ -217,8 +211,9 @@ export function RangePicker({
     return { year: y || 2026, month: (m || 12) - 1 };
   });
 
+  // Sync draft strictly on the false -> true open edge so background updates never wipe active selection
   useEffect(() => {
-    if (popoverOpen) {
+    if (popoverOpen && !prevOpenRef.current) {
       setDraftStart(customRange.start);
       setDraftEnd(customRange.end);
       setPickingEnd(false);
@@ -226,6 +221,7 @@ export function RangePicker({
       const [y, m] = customRange.end.split("-").map(Number);
       setRightYM({ year: y || 2026, month: (m || 12) - 1 });
     }
+    prevOpenRef.current = popoverOpen;
   }, [popoverOpen, customRange]);
 
   const leftYM = useMemo(

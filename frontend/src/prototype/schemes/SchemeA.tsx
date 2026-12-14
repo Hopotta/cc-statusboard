@@ -1,5 +1,4 @@
 import { useMemo, useState } from "react";
-import { AGENT_PROFILES } from "../mockData";
 import {
   formatCompactTokens,
   formatDuration,
@@ -29,18 +28,18 @@ import {
 import {
   CompactHeatmap,
   HourlyRhythmChart,
-  SessionInspectorBody,
   TokenMixBar,
   TokenTrendChart,
 } from "../components/VisualPrimitives";
-import { GlassDrawer } from "../components/GlassDrawer";
+import { SessionDrawer } from "../components/SessionDrawer";
 import { RangePicker } from "../components/RangePicker";
+import { useAgentMap, useProgressiveList } from "../hooks/useListHelpers";
 
 type NavSection = "overview" | "sessions" | "projects" | "models";
 
 export function SchemeA({
   dataset,
-  agents = AGENT_PROFILES,
+  agents = [],
   selectedAgents,
   onToggleAgent,
   onSelectAllAgents,
@@ -78,6 +77,7 @@ export function SchemeA({
   const [section, setSection] = useState<NavSection>("overview");
   const [search, setSearch] = useState("");
   const [inspectSession, setInspectSession] = useState<ComputedSessionRow | null>(null);
+  const agentMap = useAgentMap(agents);
 
   const filteredSessions = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -89,6 +89,12 @@ export function SchemeA({
         s.id.toLowerCase().includes(q),
     );
   }, [dataset.sessions, search]);
+
+  const {
+    visibleItems: visibleSessions,
+    hasMore: hasMoreSessions,
+    sentinelRef: sessionsSentinelRef,
+  } = useProgressiveList(filteredSessions);
 
   const todayDeltaPct =
     dataset.yesterdayTokens > 0
@@ -463,10 +469,10 @@ export function SchemeA({
                   </div>
                   <div className="divide-y" style={{ borderColor: "var(--border-hairline)" }}>
                     {dataset.sessions.slice(0, 6).map((s) => {
-                      const ag = agents.find((a) => a.id === s.agentId);
+                      const ag = agentMap.get(s.agentId);
                       return (
                         <button
-                          key={s.id}
+                          key={`${s.agentId}:${s.id}`}
                           type="button"
                           onClick={() => setInspectSession(s)}
                           className="flex w-full items-center justify-between gap-3 py-2.5 text-left"
@@ -524,7 +530,7 @@ export function SchemeA({
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
                     placeholder={t.searchSessions}
-                    className="rounded-lg py-1.5 pl-8 pr-3 text-[13px] outline-none"
+                    className="rounded-lg py-1.5 pl-8 pr-3 text-[13px]"
                     style={{
                       backgroundColor: "var(--bg-subtle)",
                       color: "var(--text-primary)",
@@ -545,11 +551,11 @@ export function SchemeA({
                     </tr>
                   </thead>
                   <tbody>
-                    {filteredSessions.map((s) => {
-                      const ag = agents.find((a) => a.id === s.agentId);
+                    {visibleSessions.map((s) => {
+                      const ag = agentMap.get(s.agentId);
                       return (
                         <tr
-                          key={s.id}
+                          key={`${s.agentId}:${s.id}`}
                           onClick={() => setInspectSession(s)}
                           className="cursor-pointer"
                           style={{ borderBottom: "1px solid var(--border-hairline)" }}
@@ -604,6 +610,7 @@ export function SchemeA({
                     })}
                   </tbody>
                 </table>
+                {hasMoreSessions && <div ref={sessionsSentinelRef} className="h-6" />}
               </div>
             </section>
           )}
@@ -718,27 +725,15 @@ export function SchemeA({
         </main>
       </div>
 
-      <GlassDrawer
-        open={Boolean(inspectSession)}
-        title={t.sessionDetailTitle}
-        subtitle={inspectSession ? `${inspectSession.project} · ${inspectSession.displayModelId}` : undefined}
+      <SessionDrawer
+        session={inspectSession}
+        catalog={catalog}
+        pricingSyncMeta={pricingSyncMeta}
+        t={t}
+        approxUsd={approxUsd}
         onClose={() => setInspectSession(null)}
-      >
-        {inspectSession && (
-          <SessionInspectorBody
-            session={inspectSession}
-            rateCard={catalog[inspectSession.displayModelId] ?? catalog[inspectSession.modelId]}
-            catalogVersion={pricingSyncMeta?.catalogVersion}
-            catalogSource={pricingSyncMeta?.source}
-            t={t}
-            approxUsd={approxUsd}
-            onOpenPricing={(mid) => {
-              setInspectSession(null);
-              onOpenPricing(mid);
-            }}
-          />
-        )}
-      </GlassDrawer>
+        onOpenPricing={onOpenPricing}
+      />
     </div>
   );
 }

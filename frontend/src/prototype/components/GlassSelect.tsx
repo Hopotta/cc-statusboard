@@ -40,7 +40,7 @@ export function GlassSelect<T extends string>({
         aria-expanded={open}
         aria-label={ariaLabel}
         onClick={() => setOpen((v) => !v)}
-        className={`inline-flex items-center justify-between gap-2 rounded-lg font-medium outline-none ${
+        className={`inline-flex items-center justify-between gap-2 rounded-lg font-medium ${
           compact ? "px-2.5 py-1 text-[12px]" : "px-3 py-1.5 text-[12.5px]"
         }`}
         style={{

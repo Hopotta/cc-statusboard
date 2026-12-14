@@ -5,6 +5,7 @@ interface GlassDrawerProps {
   open: boolean;
   title: string;
   subtitle?: string;
+  closeLabel?: string;
   onClose: () => void;
   children: ReactNode;
 }
@@ -14,7 +15,14 @@ interface GlassDrawerProps {
  * Implements `closedby="any"` + showModal() with the mandatory bounding-box
  * backdrop click fallback for runtimes without HTMLDialogElement.closedBy.
  */
-export function GlassDrawer({ open, title, subtitle, onClose, children }: GlassDrawerProps) {
+export function GlassDrawer({
+  open,
+  title,
+  subtitle,
+  closeLabel = "Close",
+  onClose,
+  children,
+}: GlassDrawerProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const titleId = useId();
 
@@ -92,7 +100,7 @@ export function GlassDrawer({ open, title, subtitle, onClose, children }: GlassD
             <button
               type="button"
               onClick={onClose}
-              aria-label="关闭抽屉"
+              aria-label={closeLabel}
               className="glass-btn inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md"
             >
               <CloseIcon size={15} />

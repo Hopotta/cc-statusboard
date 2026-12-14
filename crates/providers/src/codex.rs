@@ -1,6 +1,8 @@
+use crate::file_cache::FileParseCache;
 use crate::util::{
-    accumulate_task_metrics, dominant_category, dominant_model, json_u64, parse_iso_utc,
-    top_tools_from_map, trim_timeline, utc_day_string,
+    accumulate_task_metrics, dominant_category, dominant_model, extract_utc_day,
+    for_each_jsonl_line, has_injected_prefix, json_u64, parse_iso_utc, top_tools_from_map,
+    trim_timeline,
 };
 use crate::{AgentProvider, ProviderScanOutput};
 use chrono::{DateTime, Utc};
@@ -12,17 +14,20 @@ use statusboard_domain::{
 };
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 use walkdir::WalkDir;
 
-const INJECTED_PREFIXES: &[&str] = &[
-    "<command-",
-    "<local-command-",
-    "[Request interrupted",
-    "<task-notification",
-];
+fn codex_cache() -> &'static FileParseCache<RolloutScan> {
+    static CACHE: OnceLock<FileParseCache<RolloutScan>> = OnceLock::new();
+    CACHE.get_or_init(FileParseCache::new)
+}
+
+pub fn clear_cache() {
+    codex_cache().clear();
+}
 
 pub struct CodexProvider;
 
@@ -145,9 +150,19 @@ fn extract_input_text(content: Option<&Value>) -> String {
         .join("\n")
 }
 
-fn scan_one_rollout(path: &Path, out: &mut ProviderScanOutput) {
+#[derive(Clone, Default)]
+struct RolloutScan {
+    parsed_records: u64,
+    skipped_records: u64,
+    usage_daily: BTreeMap<String, BTreeMap<String, TokenBuckets>>,
+    task_dts: Vec<DateTime<Utc>>,
+    prompt_cats: BTreeMap<String, u64>,
+    session: Option<SessionRecord>,
+}
+
+fn scan_one_rollout(path: &Path) -> RolloutScan {
     let Ok(file) = File::open(path) else {
-        return;
+        return RolloutScan::default();
     };
     let reader = BufReader::with_capacity(64 * 1024, file);
 
@@ -166,25 +181,7 @@ fn scan_one_rollout(path: &Path, out: &mut ProviderScanOutput) {
     let mut prompt_cats: BTreeMap<String, u64> = BTreeMap::new();
     let mut timeline: Vec<TimelineEvent> = Vec::new();
 
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
-            out.profile.skipped_records += 1;
-            continue;
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_str::<Value>(trimmed) else {
-            out.profile.skipped_records += 1;
-            continue;
-        };
-        if !entry.is_object() {
-            out.profile.skipped_records += 1;
-            continue;
-        }
-        out.profile.parsed_records += 1;
-
+    let (parsed_records, skipped_records) = for_each_jsonl_line(reader, |entry| {
         let ts_str = entry.get("timestamp").and_then(Value::as_str);
         if let Some(ts) = ts_str {
             if first_ts.is_none() {
@@ -193,7 +190,7 @@ fn scan_one_rollout(path: &Path, out: &mut ProviderScanOutput) {
             last_ts = Some(ts.to_string());
         }
         let Some(payload) = entry.get("payload").filter(|v| v.is_object()) else {
-            continue;
+            return;
         };
 
         match entry.get("type").and_then(Value::as_str) {
@@ -284,8 +281,7 @@ fn scan_one_rollout(path: &Path, out: &mut ProviderScanOutput) {
                     match payload.get("role").and_then(Value::as_str) {
                         Some("user") => {
                             let text = extract_input_text(payload.get("content"));
-                            let trimmed_text = text.trim_start();
-                            if !INJECTED_PREFIXES.iter().any(|p| trimmed_text.starts_with(p)) {
+                            if !has_injected_prefix(&text) {
                                 if let Some(dt) = ts_str.and_then(parse_iso_utc) {
                                     task_dts.push(dt);
                                 }
@@ -333,7 +329,7 @@ fn scan_one_rollout(path: &Path, out: &mut ProviderScanOutput) {
             }
             _ => {}
         }
-    }
+    });
 
     let mut total_buckets = TokenBuckets::default();
     let mut model_usage: BTreeMap<String, TokenBuckets> = BTreeMap::new();
@@ -349,11 +345,7 @@ fn scan_one_rollout(path: &Path, out: &mut ProviderScanOutput) {
             .entry(model.to_string())
             .or_default()
             .add_assign(&buckets);
-        if let Some(day) = ts
-            .and_then(parse_iso_utc)
-            .map(|dt| utc_day_string(&dt))
-            .or_else(|| ts.filter(|s| s.len() >= 10).map(|s| s[..10].to_string()))
-        {
+        if let Some(day) = ts.and_then(extract_utc_day) {
             usage_daily
                 .entry(day)
                 .or_default()
@@ -404,24 +396,14 @@ fn scan_one_rollout(path: &Path, out: &mut ProviderScanOutput) {
 
     // Drop zero-token imported transcript stubs (exact parity with collector/codex_parser.py)
     if total_buckets.is_zero() {
-        return;
+        return RolloutScan {
+            parsed_records,
+            skipped_records,
+            ..Default::default()
+        };
     }
 
-    for (day, models) in usage_daily {
-        let day_entry = out.daily_tokens.entry(day).or_default();
-        for (m, b) in models {
-            day_entry.entry(m).or_default().add_assign(&b);
-        }
-    }
-    accumulate_task_metrics(
-        &task_dts,
-        &mut out.daily_tasks,
-        &mut out.daily_active_secs,
-        &mut out.hourly_tasks,
-    );
-    for (slug, c) in &prompt_cats {
-        *out.prompt_categories.entry(slug.clone()).or_insert(0) += *c;
-    }
+    task_dts.sort();
 
     let id = session_id.unwrap_or_else(|| {
         path.file_stem()
@@ -434,7 +416,7 @@ fn scan_one_rollout(path: &Path, out: &mut ProviderScanOutput) {
     let started_at = first_ts.unwrap_or_else(|| Utc::now().to_rfc3339());
     let last_active_at = last_ts.unwrap_or_else(|| started_at.clone());
 
-    out.sessions.push(SessionRecord {
+    let session = SessionRecord {
         id,
         agent_id: AgentId::Codex,
         project,
@@ -450,7 +432,16 @@ fn scan_one_rollout(path: &Path, out: &mut ProviderScanOutput) {
         top_tools: top_tools_from_map(&tool_counts, 8),
         prompt_category: dominant_category(&prompt_cats),
         timeline: trim_timeline(timeline, 60),
-    });
+    };
+
+    RolloutScan {
+        parsed_records,
+        skipped_records,
+        usage_daily,
+        task_dts,
+        prompt_cats,
+        session: Some(session),
+    }
 }
 
 pub fn scan_codex_roots(roots: &[PathBuf], capabilities: CapabilityFlags) -> ProviderScanOutput {
@@ -492,8 +483,29 @@ pub fn scan_codex_roots(roots: &[PathBuf], capabilities: CapabilityFlags) -> Pro
     }
     files.sort();
 
+    let cache = codex_cache();
     for path in &files {
-        scan_one_rollout(path, &mut out);
+        let scan = cache.get_or_parse(path, scan_one_rollout);
+        out.profile.parsed_records += scan.parsed_records;
+        out.profile.skipped_records += scan.skipped_records;
+        if let Some(session) = scan.session {
+            for (day, models) in scan.usage_daily {
+                let day_entry = out.daily_tokens.entry(day).or_default();
+                for (m, b) in models {
+                    day_entry.entry(m).or_default().add_assign(&b);
+                }
+            }
+            accumulate_task_metrics(
+                &scan.task_dts,
+                &mut out.daily_tasks,
+                &mut out.daily_active_secs,
+                &mut out.hourly_tasks,
+            );
+            for (slug, c) in &scan.prompt_cats {
+                *out.prompt_categories.entry(slug.clone()).or_insert(0) += *c;
+            }
+            out.sessions.push(session);
+        }
     }
 
     // Merge resumed rollout files that share the same native `session_id`
@@ -549,5 +561,30 @@ mod tests {
         assert_eq!(s.tokens.input, 400);
         assert_eq!(s.tokens.cache_read, 600);
         assert_eq!(s.tokens.output, 200);
+    }
+
+    #[test]
+    fn survives_multibyte_utf8_timestamp_sorts_tasks_and_merges_resumed_rollouts() {
+        let dir = TempDir::new().unwrap();
+        let mut f1 = File::create(dir.path().join("rollout-a.jsonl")).unwrap();
+        writeln!(f1, r#"{{"timestamp":"2026-10-05T08:00:00Z","type":"session_meta","payload":{{"id":"cdx-resume","cwd":"D:\\proj","model":"gpt-6-sol"}}}}"#).unwrap();
+        writeln!(f1, r#"{{"timestamp":"中文坏时间戳边界测试","type":"token_usage_record","payload":{{"response_id":"r0","usage":{{"input_tokens":100,"cached_input_tokens":0,"output_tokens":50}}}}}}"#).unwrap();
+        // Out-of-order user tasks
+        writeln!(f1, r#"{{"timestamp":"2026-10-05T08:05:00Z","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"second task"}}]}}}}"#).unwrap();
+        writeln!(f1, r#"{{"timestamp":"2026-10-05T08:00:00Z","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"first task"}}]}}}}"#).unwrap();
+
+        let mut f2 = File::create(dir.path().join("rollout-b.jsonl")).unwrap();
+        writeln!(f2, r#"{{"timestamp":"2026-10-05T09:00:00Z","type":"session_meta","payload":{{"id":"cdx-resume","cwd":"D:\\proj","model":"gpt-6-sol"}}}}"#).unwrap();
+        writeln!(f2, r#"{{"timestamp":"2026-10-05T09:00:01Z","type":"token_usage_record","payload":{{"response_id":"r2","usage":{{"input_tokens":200,"cached_input_tokens":50,"output_tokens":100}}}}}}"#).unwrap();
+
+        let out = scan_codex_roots(&[dir.path().to_path_buf()], CodexProvider.capabilities());
+        assert_eq!(out.sessions.len(), 1);
+        let s = &out.sessions[0];
+        assert_eq!(s.id, "cdx-resume");
+        assert_eq!(s.tasks, 2);
+        assert_eq!(s.active_seconds, 300);
+        assert_eq!(s.tokens.input, 250);
+        assert_eq!(s.tokens.cache_read, 50);
+        assert_eq!(s.tokens.output, 150);
     }
 }

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bar,
   BarChart,
@@ -8,7 +8,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { AGENT_PROFILES } from "../mockData";
+import { AGENT_META } from "../agentMeta";
 import {
   formatCompactTokens,
   formatDuration,
@@ -22,8 +22,21 @@ import type { I18nDict } from "../i18n";
 import type { ComputedDailyRow, ComputedSessionRow, ModelRateCard, TokenBuckets } from "../types";
 import { AlertIcon } from "../icons";
 
+function formatTimelineTime(raw: string): string {
+  if (/^\d{2}:\d{2}(:\d{2})?$/.test(raw)) {
+    return raw.slice(0, 5);
+  }
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) {
+    return raw.slice(0, 5);
+  }
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
 /* --------------------------------------------------------------------------
-   1. 6-Month Activity Heatmap with Year+Month virtual X-axis & glass tooltip
+   1. Activity Heatmap (26–52 weeks) with Year+Month virtual X-axis & glass tooltip
    -------------------------------------------------------------------------- */
 
 export function CompactHeatmap({
@@ -37,21 +50,38 @@ export function CompactHeatmap({
   approxUsd?: boolean;
   compact?: boolean;
 }) {
-  const [tip, setTip] = useState<{ x: number; y: number; row: ComputedDailyRow } | null>(null);
+  const [hoveredRow, setHoveredRow] = useState<ComputedDailyRow | null>(null);
+  const tipRef = useRef<HTMLDivElement | null>(null);
+  const tipPosRef = useRef<{ x: number; y: number }>({ x: -9999, y: -9999 });
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const weeks = useMemo(() => {
-    const windowDays = days.slice(-182);
     const cols: ComputedDailyRow[][] = [];
-    for (let i = 0; i < windowDays.length; i += 7) {
-      cols.push(windowDays.slice(i, i + 7));
+    for (let i = 0; i < days.length; i += 7) {
+      cols.push(days.slice(i, i + 7));
     }
     return cols;
   }, [days]);
 
   const maxTokens = useMemo(
-    () => Math.max(1, ...days.slice(-182).map((d) => d.totalTokens)),
+    () => Math.max(1, ...days.map((d) => d.totalTokens)),
     [days],
   );
+
+  const wideScroll = weeks.length > 28;
+  const minTrackWidth = wideScroll ? weeks.length * (compact ? 12 : 14) : undefined;
+
+  useEffect(() => {
+    if (wideScroll && scrollRef.current) {
+      scrollRef.current.scrollLeft = scrollRef.current.scrollWidth;
+    }
+  }, [wideScroll, weeks.length]);
+
+  useEffect(() => {
+    if (hoveredRow && tipRef.current) {
+      tipRef.current.style.transform = `translate3d(${tipPosRef.current.x}px, ${tipPosRef.current.y}px, 0)`;
+    }
+  }, [hoveredRow]);
 
   // Build Year+Month virtual X-axis ticks aligned to week columns with guaranteed spacing
   const monthTicks = useMemo(() => {
@@ -71,18 +101,18 @@ export function CompactHeatmap({
       }
     });
 
-    const minPctGap = compact ? 18 : 13;
+    const minPctGap = wideScroll ? 9 : compact ? 18 : 13;
     const filtered: Array<{ col: number; label: string; pct: number; alignEnd: boolean }> = [];
     for (const tick of raw) {
-      const alignEnd = tick.pct > 84;
-      const effectivePct = alignEnd ? 92 : tick.pct;
+      const alignEnd = tick.pct > 86;
+      const effectivePct = alignEnd ? 94 : tick.pct;
       const prev = filtered[filtered.length - 1];
       if (!prev || effectivePct - prev.pct >= minPctGap) {
         filtered.push({ ...tick, alignEnd });
       }
     }
     return filtered;
-  }, [weeks, compact]);
+  }, [weeks, compact, wideScroll]);
 
   const cellBg = (tokens: number) => {
     if (tokens <= 0) return "var(--bg-subtle)";
@@ -93,62 +123,81 @@ export function CompactHeatmap({
     return "var(--accent)";
   };
 
+  const placeTip = (clientX: number, clientY: number) => {
+    const flipX = clientX + 210 > window.innerWidth;
+    const flipY = clientY + 110 > window.innerHeight;
+    const x = Math.max(8, flipX ? clientX - 196 : clientX + 14);
+    const y = Math.max(8, flipY ? clientY - 96 : clientY + 14);
+    tipPosRef.current = { x, y };
+    if (tipRef.current) {
+      tipRef.current.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    }
+  };
+
   return (
     <div className="relative">
       <div
-        className="grid gap-[3px]"
-        style={{ gridTemplateColumns: `repeat(${Math.max(1, weeks.length)}, minmax(0, 1fr))` }}
-        onMouseLeave={() => setTip(null)}
+        ref={scrollRef}
+        className={wideScroll ? "desktop-scroll overflow-x-auto pb-1" : undefined}
       >
-        {weeks.map((week, wi) => (
-          <div key={wi} className="grid grid-rows-7 gap-[3px]">
-            {week.map((day) => (
-              <div
-                key={day.date}
-                className="heat-tile aspect-square w-full rounded-[2.5px]"
-                style={{
-                  minHeight: compact ? 8 : 10,
-                  backgroundColor: cellBg(day.totalTokens),
-                }}
-                onMouseMove={(e) => {
-                  const flipX = e.clientX + 210 > window.innerWidth;
-                  const flipY = e.clientY + 110 > window.innerHeight;
-                  setTip({
-                    x: flipX ? e.clientX - 196 : e.clientX + 14,
-                    y: flipY ? e.clientY - 96 : e.clientY + 14,
-                    row: day,
-                  });
-                }}
-              />
+        <div style={minTrackWidth ? { minWidth: `${minTrackWidth}px` } : undefined}>
+          <div
+            className={wideScroll ? "grid gap-[2px]" : "grid gap-[3px]"}
+            style={{ gridTemplateColumns: `repeat(${Math.max(1, weeks.length)}, minmax(0, 1fr))` }}
+            onMouseLeave={() => setHoveredRow(null)}
+          >
+            {weeks.map((week, wi) => (
+              <div key={wi} className={wideScroll ? "grid grid-rows-7 gap-[2px]" : "grid grid-rows-7 gap-[3px]"}>
+                {week.map((day) => (
+                  <div
+                    key={day.date}
+                    className="heat-tile aspect-square w-full rounded-[2.5px]"
+                    style={{
+                      minHeight: compact ? 8 : 10,
+                      backgroundColor: cellBg(day.totalTokens),
+                    }}
+                    onMouseEnter={(e) => {
+                      placeTip(e.clientX, e.clientY);
+                      setHoveredRow(day);
+                    }}
+                    onMouseMove={(e) => {
+                      placeTip(e.clientX, e.clientY);
+                      if (hoveredRow?.date !== day.date) {
+                        setHoveredRow(day);
+                      }
+                    }}
+                  />
+                ))}
+              </div>
             ))}
           </div>
-        ))}
-      </div>
 
-      {/* Virtual horizontal axis with Year + Month ticks */}
-      <div
-        className="relative mt-2 h-5 select-none"
-        style={{ borderTop: "1px solid var(--border-hairline)" }}
-        aria-label="Heatmap timeline axis"
-      >
-        {monthTicks.map((tick) => (
+          {/* Virtual horizontal axis with Year + Month ticks */}
           <div
-            key={tick.label}
-            className={`absolute top-0 flex flex-col ${tick.alignEnd ? "items-end" : "items-start"}`}
-            style={tick.alignEnd ? { right: "0%" } : { left: `${tick.pct}%` }}
+            className="relative mt-2 h-5 select-none"
+            style={{ borderTop: "1px solid var(--border-hairline)" }}
+            aria-label="Heatmap timeline axis"
           >
-            <span
-              className="block h-1.5 w-px"
-              style={{ backgroundColor: "var(--border-strong)" }}
-            />
-            <span
-              className="tnum mt-0.5 whitespace-nowrap text-[10.5px] leading-none"
-              style={{ color: "var(--text-muted)" }}
-            >
-              {tick.label}
-            </span>
+            {monthTicks.map((tick) => (
+              <div
+                key={tick.label}
+                className={`absolute top-0 flex flex-col ${tick.alignEnd ? "items-end" : "items-start"}`}
+                style={tick.alignEnd ? { right: "0%" } : { left: `${tick.pct}%` }}
+              >
+                <span
+                  className="block h-1.5 w-px"
+                  style={{ backgroundColor: "var(--border-strong)" }}
+                />
+                <span
+                  className="tnum mt-0.5 whitespace-nowrap text-[10.5px] leading-none"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {tick.label}
+                </span>
+              </div>
+            ))}
           </div>
-        ))}
+        </div>
       </div>
 
       <div
@@ -171,29 +220,30 @@ export function CompactHeatmap({
         </div>
       </div>
 
-      {tip && (
+      {hoveredRow && (
         <div
+          ref={tipRef}
           className="glass-floating pointer-events-none fixed left-0 top-0 z-50 w-48 rounded-lg px-3 py-2 text-[12px]"
           style={{
-            transform: `translate3d(${tip.x}px, ${tip.y}px, 0)`,
+            transform: `translate3d(${tipPosRef.current.x}px, ${tipPosRef.current.y}px, 0)`,
             transition: "transform 90ms ease-out",
           }}
         >
           <div className="tnum font-medium" style={{ color: "var(--glass-fg)" }}>
-            {tip.row.date}
+            {hoveredRow.date}
           </div>
           <div className="mt-1 flex justify-between gap-2" style={{ color: "var(--glass-fg-secondary)" }}>
             <span>Tokens</span>
-            <span className="tnum font-medium">{formatCompactTokens(tip.row.totalTokens)}</span>
+            <span className="tnum font-medium">{formatCompactTokens(hoveredRow.totalTokens)}</span>
           </div>
           <div className="flex justify-between gap-2" style={{ color: "var(--glass-fg-secondary)" }}>
             <span>{t.estimatedSpend}</span>
-            <span className="tnum">{formatEstimatedUsd(tip.row.costUsd, approxUsd)}</span>
+            <span className="tnum">{formatEstimatedUsd(hoveredRow.costUsd, approxUsd)}</span>
           </div>
           <div className="flex justify-between gap-2" style={{ color: "var(--glass-fg-secondary)" }}>
             <span>{t.colTasks}</span>
             <span className="tnum">
-              {tip.row.tasks} · {formatDuration(tip.row.activeSeconds)}
+              {hoveredRow.tasks} · {formatDuration(hoveredRow.activeSeconds)}
             </span>
           </div>
         </div>
@@ -474,7 +524,7 @@ export function SessionInspectorBody({
   approxUsd?: boolean;
   onOpenPricing: (modelId: string) => void;
 }) {
-  const agent = AGENT_PROFILES.find((a) => a.id === session.agentId);
+  const agent = AGENT_META[session.agentId];
   const promptTotal = session.tokens.input + session.tokens.cacheWrite + session.tokens.cacheRead;
   const cacheHit = promptTotal > 0 ? session.tokens.cacheRead / promptTotal : 0;
 
@@ -682,8 +732,12 @@ export function SessionInspectorBody({
         <div className="space-y-1.5 pl-2" style={{ borderLeft: "1px solid var(--border-hairline)" }}>
           {session.timeline.map((ev, idx) => (
             <div key={idx} className="flex items-center gap-2.5 text-[12px]">
-              <span className="tnum w-10 shrink-0" style={{ color: "var(--text-muted)" }}>
-                {ev.t}
+              <span
+                className="tnum w-11 shrink-0 text-right"
+                style={{ color: "var(--text-muted)" }}
+                title={ev.t}
+              >
+                {formatTimelineTime(ev.t)}
               </span>
               <span
                 className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
