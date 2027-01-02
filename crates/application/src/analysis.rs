@@ -96,7 +96,7 @@ impl Totals {
 
     pub fn cache_pct(&self) -> Option<f64> {
         let prompt = self.tokens.prompt_total();
-        (prompt != 0).then(|| self.tokens.cache_read as f64 * 100. / prompt as f64)
+        (prompt != 0).then_some(self.tokens.cache_read as f64 * 100. / prompt as f64)
     }
 }
 
