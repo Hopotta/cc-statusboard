@@ -14,14 +14,12 @@ jobs:
       fail-fast: false
       matrix:
         target: [x86_64-pc-windows-msvc, x86_64-pc-windows-gnu]
-    env:
-      CARGO_BUILD_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: stable-${{ matrix.target }}
           components: clippy, rustfmt
-          targets: ${{ matrix.target }}
       - name: Install MinGW-w64 tools
         if: endsWith(matrix.target, '-gnu')
         uses: msys2/setup-msys2@v2
