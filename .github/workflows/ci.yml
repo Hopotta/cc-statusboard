@@ -8,40 +8,37 @@ permissions:
   contents: read
 
 jobs:
-  collector:
-    runs-on: ${{ matrix.os }}
+  rust-desktop:
+    runs-on: windows-latest
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        target: [x86_64-pc-windows-msvc, x86_64-pc-windows-gnu]
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: '3.11'
-      - name: Install test dependency
-        run: python -m pip install pytest==8.4.2
-      - name: Test collector
-        run: python -m pytest tests -q
-
-  frontend-and-package:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+          components: clippy, rustfmt
+          targets: ${{ matrix.target }}
+      - name: Install MinGW-w64 tools
+        if: endsWith(matrix.target, '-gnu')
+        uses: msys2/setup-msys2@v2
         with:
-          python-version: '3.11'
-      - uses: actions/setup-node@v7
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc
+      - name: Use MinGW-w64 linker and resource compiler
+        if: endsWith(matrix.target, '-gnu')
+        shell: msys2 {0}
+        run: cygpath -w /mingw64/bin >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
         with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - name: Install frontend dependencies
-        run: npm ci
-        working-directory: frontend
-      - name: Type-check and build frontend
-        run: npm run build
-        working-directory: frontend
-      - name: Check packaged frontend is current
-        run: git diff --exit-code -- collector/web-ui
-      - name: Build Python wheel
-        run: python -m pip wheel . --no-deps --wheel-dir wheelhouse
+          key: ${{ matrix.target }}
+      - name: Check Rust formatting
+        if: endsWith(matrix.target, '-msvc')
+        run: cargo fmt --all -- --check
+      - name: Clippy check (all workspace targets)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Run Rust workspace test suite
+        run: cargo test --locked --workspace

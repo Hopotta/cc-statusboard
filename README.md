@@ -1,310 +1,77 @@
-# Agent Statusboard
+# Statusboard
 
-A local Web Statusboard for **Claude Code and Codex** usage — token / cost /
-model / task / project analytics, with a mission-control-style UI built on top
-of your real session logs.
+Statusboard is a local-first Windows companion for people running multiple coding agents. The UI, telemetry pipeline, pricing and desktop integrations are written in Rust. The portable release contains one executable. It uses the Windows graphics driver, system fonts and desktop services, with SQLite compiled in.
 
-![Dashboard screenshot](example.png)
+## Desktop workflow
 
-> Built on local Claude Code and Codex JSONL session logs.  [`ccusage`](https://ccusage.com/)
-> is used as Claude's offline pricing source and cross-check, never on the rebuild path.
-> Owns its own intermediate data layer (`statusboard.json`) so the data sources stay
-> swappable (Claude Code, Codex, OpenCode, custom agents).
+Open **Settings** with **Ctrl+,** to choose a sidebar, control center or workbench, language, theme and refresh policy. In **Desktop → Main font**, search installed families by English or Chinese name. Select a family or **Reset**, then **Save**. The app keeps separate fallbacks for Chinese and monospaced text. Code uses Cascadia Mono when available, followed by Consolas and Courier New. The main window uses the Windows desktop frame for snapping and resizing. Closing to the tray keeps scheduled monitoring active. Use the tray menu to quit.
 
-## What you get
+| Action | Shortcut or entry point |
+| --- | --- |
+| Peek at live tasks, context usage, budget and notifications | Alt+Shift+S or click the tray icon |
+| Keep one session above the editor | Pin in Quick peek or session details. Drag the header, click the project to return, or close the monitor independently |
+| Jump to a command or session | Ctrl+K, then ↑ / ↓ and Enter |
+| Search original logs across providers | Ctrl+Shift+F |
+| Filter sessions or find in an open conversation | Ctrl+F |
+| Select, inspect, return | ↑ / ↓, Enter, Esc |
+| Compare cost, cache reuse and agent efficiency | Alt+I |
+| Refresh now | F5 |
 
-| Section                 | Source  | What it shows                                                          |
-| ----------------------- | ------- | ---------------------------------------------------------------------- |
-| **Hero readout**        | JSONL   | the single most important number — total tokens processed               |
-| **Metric strip**        | JSONL   | time · tasks · top model · today · spend · cache share (6 tiles)        |
-| **Activity heatmap**    | JSONL   | token heatmap with a 6-month viewport; drag to pan back through the full history |
-| **Token throughput**    | JSONL   | daily token trend with selectable range (all / 1M / 3M / 6M / 1Y / custom dates), stacked input/output/cache view and outlier markers |
-| **Models**              | JSONL   | per-model bars, or rollup by provider (OpenAI, DeepSeek, …)             |
-| **Tasks**               | JSONL   | total, average, longest, busiest day, hour-of-day distribution          |
-| **Project statusboard** | JSONL   | per-project token/task/time table                                       |
-| **Sessions**            | JSONL   | per-session tokens/cost/tasks ranking (sortable)                        |
-| **Advanced analytics**  | JSONL   | tool usage, prompt categories, model efficiency, workflow timeline      |
+In Workbench, click a session to preview its model, activity and tools. Double-click or press Enter to open the reader. Sidebar and Control center open sessions on a single click. In Insights, click a cache or context warning to inspect the affected session.
 
-All numbers are derived from your own `~/.claude/projects/*.jsonl` and
-`~/.codex/{sessions,archived_sessions}/*.jsonl` files — nothing is fabricated.
-Claude dollar figures use ccusage-derived blended rates; Codex figures use
-published OpenAI API-equivalent token rates, not an invoice for ChatGPT-plan
-usage. Both are marked with "~" in the UI.
+The session reader presents a continuous, virtualized transcript. User messages sit on the right and final agent replies on the left. The model comes from the turn when available and falls back to the session model. Expand a process summary to see progress updates and individual tool calls in sequence. Expand one call for its recorded input and output. Failures and interruptions remain visible when collapsed. Use the outline to navigate the conversation and Ctrl+F to find messages or commands.
 
-## Quick start
+The outline groups initial project instructions under **Instructions**. Use the arrow next to a request to see its follow-up exchanges. Codex questions and answers appear in pairs in the transcript. A search hit reveals the corresponding outline group. If an exchange is incomplete, use **Copy source text** to inspect the original record.
 
-Requires Python 3.11+. Install the project once to expose `cc-statusboard` on
-your PATH; after that it works from **any directory and terminal**. The
-installed package includes the built frontend, so Node is not needed to run it.
+Both user and agent messages support aligned, horizontally scrollable tables, task lists, nested lists, quotes, strikethrough and fenced code. Copy a message to get its original Markdown or copy an individual code block. Embedded links and images never request remote content. For sources without readable text the reader falls back to recorded activity. Use the toolbar to open a workspace, reveal its log or resume a supported session. External editors and agent CLIs are optional and used only for their corresponding actions.
 
-### One-time setup
+**Today** is the current UTC date. The 7/30/90-day ranges end on the latest recorded date. Trends compare six metrics against an immediately preceding period of equal length when history permits. Workbench groups projects by normalized folder path. Requests and tasks retain their UTC dates across midnight and model changes. Aggregate-only records use the last active UTC day. The heatmap, task categories and local-hour distribution cover source history. Reports use the selected sources and date range. Estimated costs depend on coverage in the model catalog.
 
-Run the installer once from any directory:
+## Supported Coding Agents
 
-```bat
-# Windows (CMD / PowerShell; can also be double-clicked in Explorer)
-# Replace <project-folder> with this checkout's location; run it from any directory.
-<project-folder>\bin\install.cmd
-```
+| Agent | Local Storage | Read Isolation | Capabilities |
+| --- | --- | --- | --- |
+| **Claude Code** | `~/.claude/projects/**/*.jsonl` | Streaming read-only + file cache | Exact tokens, cache breakdown, tools, tasks, workflow timeline |
+| **Codex** | `~/.codex/{sessions,archived_sessions}/**/*.jsonl` | Streaming read-only + file cache | Exact tokens, cache/reasoning breakdown, tools, tasks, timeline |
+| **Cursor** | `%APPDATA%/Cursor/User/globalStorage/state.vscdb` | Isolated temp WAL snapshot copy | Token usage & session metrics |
+| **Gemini CLI** | `~/.gemini/tmp/**/chats/*.json` | Read-only JSON scan | Exact tokens, cache/reasoning breakdown, tasks |
+| **OpenCode** | `~/.local/share/opencode/opencode.db` | Isolated temp WAL snapshot copy | Exact tokens, cache/reasoning breakdown, tools, tasks, timeline |
+| **DeepSeek Harness** | `~/.dsh/sessions/**/*.zstd` | Streaming zstd read-only + file cache | Exact tokens, cache breakdown, tools, tasks |
+| **Antigravity** | `~/.gemini/antigravity/` (DB + transcripts) | Isolated temp WAL snapshot copy + file cache | Exact tokens, cache/reasoning breakdown, tools, tasks, timeline |
 
-```bash
-# macOS / Linux (bash, zsh, fish, or sh)
-# Replace /path/to/cc-statusboard with this checkout's location.
-/path/to/cc-statusboard/bin/install
-```
+## Workspace
 
-It installs the local checkout in editable mode and permanently configures the
-current user's command path (Windows user `Path`; macOS/Linux default-shell
-startup files). Close and reopen your terminal once; after that, from any
-directory, simply run:
-
-```bat
-cc-statusboard -w
-```
-
-No recurring `pip install`, `set PATH`, or project-directory navigation is
-needed. After a Git update, stop the running server with `Ctrl+C` and launch
-`cc-statusboard` again. Rerun the installer only if this project's Python
-dependencies or command definition changes.
-
-### Manual setup
-
-```bash
-# Recommended: isolated install, with its command directory added to PATH.
-pipx install .
-
-# For a local checkout, install once in editable mode. Future source updates
-# are picked up without reinstalling the Python package.
-python -m pip install --editable .
-
-# Generate, serve, and open http://127.0.0.1:3456
-cc-statusboard
-
-# Watch Claude Code and Codex JSONL files for changes.
-cc-statusboard -w
-```
-
-`--watch` and `-w` are equivalent. Other common options are `-p 4000` (or
-`--port 4000`), `-n` (`--no-open`), `-V` (`--version`), and `-h` (`--help`).
-The global command stores `statusboard.json` and its pricing cache in your
-user data directory (`%LOCALAPPDATA%\\cc-statusboard` on Windows,
-`~/.local/state/cc-statusboard` on Linux); use `--data-dir DIR` or the
-`CC_STATUSBOARD_DATA_DIR` environment variable to choose another location.
-
-For development from a checkout, Node 18+ is required once to build the UI:
-
-```bash
-cd frontend && npm install && cd ..
-bin/cc-statusboard              # POSIX (bash / zsh)
-bin/cc-statusboard.cmd -w       # Windows
-```
-
-The project-local wrappers remain supported and deliberately write their
-generated artifact into the checkout root.
-
-## Project layout
-
-```
-cc-statusboard/
-├── collector/
-│   ├── ccusage_parser.py     # wraps `ccusage` CLI, parses JSON (offline use)
-│   ├── jsonl_parser.py       # single-pass scan of ~/.claude/projects/ (tasks, time, tokens)
-│   ├── codex_parser.py       # single-pass scan of Codex rollout logs (old + new formats)
-│   ├── codex_pricing.py      # published OpenAI API-equivalent token-type rates
-│   ├── native_usage.py       # global totals / models / daily from the scans
-│   ├── reconcile.py          # background ccusage refresh: pricing + cross-check
-│   ├── advanced.py           # analytics from the scan (tools, prompts, efficiency, timeline)
-│   ├── aggregator.py         # joins everything into statusboard.json
-│   ├── watcher.py            # shared JSONL change watcher (both CLI entrypoints)
-│   ├── generate_statusboard.py  # CLI: build + (optional) watch statusboard.json
-│   ├── install.py             # cross-platform editable install + user PATH setup
-│   ├── serve_statusboard.py  # CLI: serve the built frontend + open browser
-│   └── web-ui/               # versioned production frontend, shipped with the Python package
-├── frontend/
-│   ├── src/                 # React + Vite + Tailwind + Recharts
-├── bin/
-│   ├── cc-statusboard       # POSIX launcher
-│   ├── cc-statusboard.cmd   # Windows launcher
-│   ├── install              # one-time macOS/Linux installer
-│   └── install.cmd          # one-time Windows installer
-├── statusboard.json         # generated data artefact
-├── CHANGELOG.md
-├── LICENSE
-├── pyproject.toml            # installable Python package + cc-statusboard command
-└── README.md
-```
-
-## Data model
-
-`statusboard.json` is the single source of truth for the UI.  Top-level keys:
-
-```jsonc
-{
-  "summary":       { "totalTokens": 18559011, "totalTasks": 55, "totalTimeHuman": "4h 33m",
-                     "averageTaskHuman": "4m", "mostUsedModel": { ... }, "totalCost": 1.27 },
-  "tokens":        { "total", "input", "output", "cacheCreation", "cacheRead", "cost" },
-  "models":        [ { "modelName", "totalTokens", "inputTokens", "outputTokens",
-                       "cacheCreationTokens", "cacheReadTokens", "cost", "sharePct" }, ... ],
-  "tasks":         { "total", "activeSeconds", "activeHuman", "averageSeconds",
-                     "averageHuman", "longestSeconds", "busiestDay",
-                     "hourlyTasks": [24 ints, local-hour task counts] },
-  "projects":      [ { "project", "projectPath", "tasks", "activeSeconds",
-                       "activeHuman", "tokens", "cost", "files",
-                       "modelUsage": { "<model>": { "inputTokens", "outputTokens",
-                                                    "cacheCreationTokens",
-                                                    "cacheReadTokens" } } }, ... ],
-  "sessions":      [ { "sessionId", "project", "projectPath", "files", "tasks",
-                       "activeSeconds", "activeHuman", "tokens", "cost",
-                       "averageSeconds", "firstTs", "lastTs" }, ... ],
-  "dailyActivity": [ { "date", "tokens", "inputTokens", "outputTokens",
-                       "cacheCreationTokens", "cacheReadTokens", "cost",
-                       "tasks", "activeSeconds" }, ... ],
-  "advanced": {
-    "toolUsage":        { "tools": [...], "total", "uniqueTools", "byProject" },
-    "workflowTimeline": { "sessions": [ { "sessionId", "events", "firstEvent",
-                                          "lastEvent" }, ... ], "count" },
-    "promptCategories": { "categories": [...], "total", "classifierVersion" },
-    "modelEfficiency":  { "tokensPerTask", "costPerTask", "outputRatio",
-                          "cacheShare", "cacheReadTokens",
-                          "cacheCreationTokens", "inputTokens",
-                          "totalTokens", "totalCost" }
-  },
-  "generatedAt": "ISO-8601 UTC timestamp",
-  "meta": {
-    "pricingSource": "ccusage | openai-api | mixed | none",
-    "pricingAsOf": "when the pricing table was last refreshed (or null)",
-    "pricingCoverage": "share of native tokens covered by a model-level price, 0–1 (or null)",
-    "ccusageReconciledAt": "when ccusage last refreshed its cache (or null)",
-    "ccusageTotalTokens": "ccusage's cross-check total over matched models (or null)",
-    "ccusageOtherAgentsTokens": "ccusage volume from models absent natively (e.g. Codex CLI)",
-    "totalTokensDiffPct": "(native - ccusage matched) / ccusage matched, signed percent"
-  },
-  "agents": [ { "id", "label", "state", "source" }, ... ],
-  "agentData": { "claude-code": { "…payload" }, "codex": { "…payload" } }
-}
-```
-
-## Design choices
-
-- **Backend:** a thin Python layer.  All token/model/daily math is computed
-  natively from the JSONL `message.usage` records during the single-pass scan —
-  a full rebuild takes seconds and stays fresh while you work.  `ccusage` runs
-  in the background (server start + every 6 h, serial, 5-minute timeout) purely
-  to refresh the pricing table and cross-check the native totals; it can never
-  stall a rebuild, and its absence only zeroes the dollar figures
-  (`meta.pricingSource = "none"`).
-- **Data authority:** the native JSONL aggregation is authoritative and always
-  fresh; ccusage is an eventually-consistent external oracle (pricing may lag
-  usage by up to the reconcile interval — `meta.pricingAsOf` says when it was
-  last refreshed).  A failed ccusage run never deletes or corrupts the cache —
-  the last known-good pricing keeps serving.
-- **Storage:** `statusboard.json`, not SQLite — keeps the project portable and lets
-  the UI be a pure static bundle.
-- **Frontend:** React + Vite + Tailwind + Recharts.  Mission-control palette
-  (deep ink, signal amber, mint, sun).  JetBrains Mono for telemetry, Inter for UI.
-- **No telemetry leaves your machine** — everything is local.  The dashboard talks
-  only to the local Python server.
-
-## Privacy boundary
-
-The pipeline is `raw logs → local processing → aggregate-only artifact`, and
-that last step is deliberate:
-
-- **No prompt text ever enters `statusboard.json.**  Timeline events carry
-  labels (`user` / tool name), and prompt categories ship as counts only.
-  Your prompts may contain source code, file paths, or credentials — the
-  artifact is designed to be shareable without them.
-- **What does remain:** `projectPath` (the cwd a project was started in),
-  `sessionId` (opaque UUIDs), and model/tool names.  These are needed for the
-  tables to be useful; be aware they reveal your directory layout and project
-  names if you post the JSON publicly.
-- The workflow timeline identifies sessions by `sessionId` only — no local
-  file paths.
-
-## Pricing semantics
-
-Unit prices are blended per-model rates (ccusage daily `modelBreakdowns`:
-model cost ÷ model tokens).  Two cases a price table can express:
-
-- **Explicit $0** — the model appears in the table with cost 0 (free model,
-  or absent from ccusage's LiteLLM price list).  Honored as-is: the model
-  bills 0, never the fallback.
-- **Absent from the table** — no entry at all.  The model falls back to the
-  blended unit price of the priced universe (`priced cost ÷ priced tokens`).
-
-`meta.pricingCoverage` reports the share of native tokens covered by a
-model-level price, so an estimate like "~$195" can always be read together
-with how much of it is table-priced vs. fallback-estimated.  All dollar
-figures are approximations (±10% or worse on router models) — the UI marks
-every cost with a "~".
-
-## Task counting rule
-
-> A "task" is a real user message: `type=user` AND no `toolUseResult`, AND
-> not system-injected (no `isMeta`, no `<command-*>` slash-command expansion,
-> no interrupt placeholder).
-
-That filters out tool responses (which are echoed back as `type=user` too)
-and injected entries, so every task metric counts the same population of
-genuine user prompts.
-
-## Active-time rule
-
-> For each user task, duration = next user task timestamp − this task timestamp,
-> capped at 2 hours.
-
-The 2-hour cap is intentional: a session can stay open for days while the user is
-AFK; without a cap, "active time" would conflate wall-clock with effort.
-
-Read `activeSeconds` as **inferred interaction time**, not measured execution
-time: the logs cannot separate Claude's work from the user's think time, so
-each "duration" is the bounded interval between consecutive user prompts.
-(The field name is kept for artifact compatibility; `longestSeconds` is the
-longest such observed interval, and stays 0 — "unknown" — when no intervals
-exist rather than borrowing a project average.)
-
-## Per-project token rule
-
-> Project tokens are measured directly from the `message.usage` records in each
-> JSONL file. Multiple content blocks of one API response share a `message.id`
-> and each carry the full usage — each response is counted exactly once.
-
-Claude project and session costs use model rates derived from ccusage's daily
-`modelBreakdowns` (models without pricing data fall back to the priced-model
-average). Codex project and session estimates use each file's input, output,
-and cache token mix at the published API-equivalent rates. Note ccusage's
-scope is broader than this dashboard's:
-its daily rollup also covers other agents' session logs (`~/.codex` — the
-gpt-*/codex-* models). The artifact's cross-check (`meta.totalTokensDiffPct`)
-therefore compares only the models both sides see, excluding ccusage's
-other-agent volume into `meta.ccusageOtherAgentsTokens`; on the same model
-universe the two totals agree to within ±0.05% on a fresh reconciliation
-(the diff drifts slightly positive while the ccusage cache ages — read it
-together with `meta.ccusageReconciledAt`).
-
-## Adding a new agent
-
-The schema is intentionally agent-agnostic. To wire up another agent (OpenCode
-or a custom agent), add an adapter that emits the same shape as
-`collector/jsonl_parser.py` and feed it into `aggregator.aggregate()`.
+| Crate | Responsibility |
+| --- | --- |
+| `domain` | Session types, settings, prompt classification, exact integer pico-USD arithmetic |
+| `pricing` | Model normalization, bundled catalog, overrides, optional OpenRouter sync |
+| `providers` | Seven read-only adapters, archive import, isolated SQLite copies, incremental parsing, transcript search |
+| `storage` | SQLite snapshot cache and atomic configuration updates |
+| `scanner` | Parallel scans, file watchers, schedule, watchdog, insights, reports and redacted diagnostics |
+| `application` | Serialized worker, snapshot publication, period comparison, project accounting and indexed selection |
+| `desktop` | `statusboard.exe`, native egui views, eframe with OpenGL and Direct3D 12 rendering and Windows integration |
 
 ## Development
 
-```bash
-# Run data + frontend in watch mode
-python collector/serve_statusboard.py --watch &      # gen + watch + serve on :3456
-cd frontend && npm run dev                            # vite dev with HMR on :5173
+Build on Windows 10 or 11 x64 with stable Rust, a C toolchain for bundled SQLite, and Windows resource tools. The MSVC toolchain uses Visual Studio Build Tools and the Windows SDK. MinGW-w64 uses GCC and windres. If OpenGL initialization fails, Statusboard retries with the Direct3D 12 backend. Install a Simplified Chinese font such as Microsoft YaHei for Chinese text.
+
+```powershell
+cargo run --locked -p statusboard
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo build --release --locked -p statusboard -j 4
 ```
 
-Both the dev server (:5173) and the production server (:3456) read the same
-root `statusboard.json` — there is a single data artefact.
+Run `target/release/statusboard.exe` or copy it to a portable directory. The release workflow reads the application version from Cargo metadata. Change `workspace.package.version` in the root manifest and refresh the workspace lockfile together. The CI matrix tests formatting, Clippy and unit/integration tests on both MSVC and MinGW-w64. The release workflow packages `statusboard.exe`, `LICENSE`, agent artwork credits (`Agent-marks.md`) and a separate SHA-256 checksum file into a portable ZIP. A matching `v<version>` tag push publishes those assets to GitHub Releases. Manual runs create artifacts only.
 
-Before shipping a change, run `python -m pytest tests -q` and
-`cd frontend && npm ci && npm run build`. The build script checks TypeScript
-before producing the frontend bundle shipped in the Python package. CI checks
-the collector on Windows and Linux and verifies that the committed bundle
-matches the frontend source.
+The optional live scan test reads the current user's agent data and is excluded from routine CI.
+
+## Data and privacy
+
+- Settings, local pricing overrides and window geometry live under `%APPDATA%\cc-statusboard`. The SQLite cache, remote price cache, logs and optional `live_status.json` feed use `%LOCALAPPDATA%\cc-statusboard`. Existing installations reuse those paths.
+- The application reads agent data locally. SQLite sources are copied with their WAL to a temporary directory, where SQLite rebuilds its shared-memory index. The reader retains up to two isolated copies, checks the database and WAL stamps before reuse, and releases them after 20 seconds of inactivity. Raw prompts are excluded from telemetry snapshots, diagnostics and reports.
+- Pricing uses the [bundled catalog](pricing_catalog.json) and local overrides. Optional daily updates fetch [OpenRouter model rates](https://openrouter.ai/api/v1/models) without sending session data. Disable daily sync for offline operation. Explicit zero prices and missing rates have distinct semantics. Unknown models stay unpriced. A long-context multiplier applies only to a measured request above the rate threshold. The app stores numeric request counts for repricing. Aggregate-only sources use standard rates.
 
 ## License
 
-[MIT](LICENSE) — do whatever.
+MIT — see [LICENSE](LICENSE).
